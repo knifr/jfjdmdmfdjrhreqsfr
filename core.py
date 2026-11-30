@@ -11,7 +11,7 @@ import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
-VERSION = 12
+VERSION = 13
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -33,6 +33,8 @@ HISTORY_CHARS = 6000  # сколько символов прошлого диа�
 INPUT_CHARS = 14000
 
 BOT_NAME = os.environ.get("BOT_NAME", "Помощник")
+# боты, которых надо помнить и после перезапуска: «Мира @username; Другой @username»
+BOTS = os.environ.get("BOTS", "").strip()
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT") or (
     "Ты свой человек в компании и помощник в Telegram: говори на «ты», живо и неформально, "
     "как друг, без канцелярщины и без разговоров о своих настройках. Пиши кратко и по делу, простым текстом без "
@@ -88,6 +90,7 @@ state_lock = threading.RLock()
 # что бот видел в группах
 chat_log = collections.defaultdict(lambda: collections.deque(maxlen=3000))
 members = collections.defaultdict(dict)  # chat_id -> {user_id: [имя, число сообщений]}
+known_bots = collections.defaultdict(dict)  # chat_id -> {id бота: «имя (@username)»}
 log_lock = threading.Lock()
 
 
@@ -286,5 +289,3 @@ def send(chat_id, text, reply_to=None):
             reply_to = None
         tg("sendMessage", chat_id=chat_id, text=text[:cut], **extra)
         text = text[cut:].lstrip()
-
-
