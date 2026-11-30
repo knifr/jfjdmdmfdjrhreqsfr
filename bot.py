@@ -41,6 +41,9 @@ RENAME = re.compile(
 seen_updates = collections.deque(maxlen=500)
 seen_lock = threading.Lock()
 bot_messages = collections.Counter()  # сколько сообщений от других ботов дошло
+bot_last = {}  # что случилось с последним сообщением бота: видно в /status
+bot_versions = collections.OrderedDict()  # (чат, сообщение) -> свежая версия
+bot_answered = collections.deque(maxlen=500)
 OWNER_QUESTION = re.compile(
     r"(?:кто\s+(?:тебя\s+(?:создал|сделал)|(?:(?:тво[йи]|у\s+тебя)\s+)?(?:владелец|создатель|хозяин)"
     r"(?:\s+(?:бота|тебя|клопа))?)|(?:твой|твоего)\s+(?:владелец|создатель|хозяин))\s*[?!.)]*$", re.I)
@@ -126,6 +129,35 @@ def allow_bot_reply(chat_id):
         return True
 
 
+def rich_text(value):
+    """Текст из «rich message»: так некоторые боты присылают оформленные сообщения."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(rich_text(v) for v in value)
+    if not isinstance(value, dict):
+        return ""
+    parts = []
+    for key in ("summary", "text", "blocks", "items", "cells", "caption", "credit"):
+        if key in value:
+            inner = value[key]
+            if key in ("blocks", "items", "cells") and isinstance(inner, list):
+                parts.append("\n".join(rich_text(v) for v in inner))
+            else:
+                parts.append(rich_text(inner))
+    result = ("" if "type" in value and len(parts) == 1 else "\n").join(p for p in parts if p)
+    username = value.get("username")
+    if value.get("type") == "mention" and username and username.lower() not in result.lower():
+        result += f" @{username}"
+    return result
+
+
+def normalize(msg):
+    for item in (msg, msg.get("reply_to_message")):
+        if item and item.get("rich_message") and not item.get("text"):
+            item["text"] = rich_text(item["rich_message"])[:4000]
+
+
 def rename(chat_id, new_name):
     new_name = new_name.strip()
     if not re.fullmatch(r"[A-Za-zА-Яа-яЁё0-9_ -]{2,30}", new_name):
@@ -174,6 +206,7 @@ def command_reply(chat_id, msg, command):
         return (f"Версия {VERSION}\nИмя: {name}\nСтиль: {chat_style(chat_id)}\n"
                 f"Вижу все сообщения групп: {yes(me.get('can_read_all_group_messages'))}\n"
                 f"Сообщений от ботов получено: {bot_messages[chat_id]}\n"
+                f"Последнее от бота: {bot_last.get(chat_id, 'ничего не приходило')}\n"
                 f"Рисование настроено: {yes(media.draw_enabled())}")
     if command in ("/start", "/help"):
         if command == "/start":
@@ -473,16 +506,28 @@ def answer(chat_id, msg):
 
 def handle_update(update):
     msg = update.get("message")
+    edited = False
     if not msg:
-        return
+        # боты часто дописывают ответ правкой, и упоминание появляется только в ней
+        msg = update.get("edited_message")
+        if not msg or not from_bot(msg):
+            return
+        edited = True
+    normalize(msg)
     kind = msg["chat"]["type"]
     if kind not in ("private", "group", "supergroup"):
         return
     group = kind != "private"
     chat_id = msg["chat"]["id"]
     bot_author = from_bot(msg)
+    key = (chat_id, msg.get("message_id"))
     if bot_author:
-        bot_messages[chat_id] += 1
+        if not edited:
+            bot_messages[chat_id] += 1
+        with bot_lock:
+            bot_versions[key] = msg
+            while len(bot_versions) > 200:
+                bot_versions.popitem(last=False)
     allowed = not ALLOWED_USERS or str(msg.get("from", {}).get("id", "")) in ALLOWED_USERS
     if allowed and not bot_author and "pinned_message" not in msg:
         update_chat(chat_id, type=kind, last=time.time(), nudged=False,
@@ -493,15 +538,30 @@ def handle_update(update):
         bot_streak[chat_id] = 0  # человек написал: перепалке можно начаться заново
     if group:
         called = addressed(msg)
-        if not parse_command(msg):  # команды в переписку не записываем
+        if not edited and not parse_command(msg):  # команды в переписку не записываем
             features.record(chat_id, msg)
         if not called:
+            if bot_author and key not in bot_answered:
+                fields = ", ".join(k for k in ("text", "caption", "rich_message") if k in msg) or "без текста"
+                bot_last[chat_id] = f"не увидел обращения ко мне ({fields})"
             return
     if bot_author:
-        if (msg["from"].get("id") == me.get("id") or parse_command(msg)
-                or chat_style(chat_id) == "soft" or not allow_bot_reply(chat_id)):
+        if msg["from"].get("id") == me.get("id") or parse_command(msg):
             return
-        time.sleep(BOT_PAUSE)
+        if chat_style(chat_id) == "soft":
+            bot_last[chat_id] = "молчу: включён /soft"
+            return
+        with bot_lock:
+            if key in bot_answered:
+                return
+            if msg.get("message_id") is not None:
+                bot_answered.append(key)
+        if not allow_bot_reply(chat_id):
+            bot_last[chat_id] = "молчу: лимит ответов ботам"
+            return
+        bot_last[chat_id] = "отвечаю"
+        time.sleep(BOT_PAUSE)  # заодно ждём, пока бот допишет сообщение
+        msg = bot_versions.get(key, msg)
     reply_to = msg.get("message_id") if group else None
     # просят поспорить с ботом: отвечаем прямо на его сообщение, чтобы он это увидел
     target = msg.get("reply_to_message", {})
@@ -516,13 +576,18 @@ def handle_update(update):
             return
         with chat_locks[chat_id]:  # сообщения одного чата обрабатываются по очереди
             send(chat_id, answer(chat_id, msg), reply_to)
+        if bot_author:
+            bot_last[chat_id] = "ответил"
     except BotError as e:
-        if not bot_author:
+        if bot_author:
+            bot_last[chat_id] = f"не смог ответить: {e}"
+        else:
             send(chat_id, str(e), reply_to)
     except Exception as e:
         # в тексте сетевых ошибок есть URL с токеном, поэтому скрываем его
         log.error("Ошибка: %s", safe(e))
         if bot_author:
+            bot_last[chat_id] = "не смог ответить: ошибка (см. логи)"
             return
         try:
             send(chat_id, "Что-то пошло не так. Попробуйте ещё раз.", reply_to)
@@ -605,7 +670,7 @@ def main():
     try:
         me.update(tg("getMe"))
         tg("setWebhook", url=f"{PUBLIC_URL}/webhook", secret_token=WEBHOOK_SECRET,
-           allowed_updates=["message"])
+           allowed_updates=["message", "edited_message"])
     except Exception as e:
         raise SystemExit("Не удалось установить webhook: " + safe(e))
     try:
