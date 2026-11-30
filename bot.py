@@ -102,13 +102,21 @@ def addressed(msg):
     text = msg.get("text") or msg.get("caption") or ""
     if RENAME.search(text):
         return True
+    entities = msg.get("entities") or msg.get("caption_entities") or []
+    if any(e.get("type") == "text_mention" and e.get("user", {}).get("id") == me.get("id")
+           for e in entities):
+        return True
     # BOT_NAME может содержать несколько имён через запятую; плюс имя из профиля бота
     called = {n.strip() for n in BOT_NAME.split(",") if n.strip()}
     called |= {n for n in (bot_name(msg["chat"]["id"]), me.get("first_name")) if n}
     # имя узнаётся и с простыми окончаниями: Клоп, Клопа, Клопу, Клопом
-    variants = [re.escape(n) + "(?:а|у|ом|е|ы)?" for n in called]
+    # эмодзи и знаки из имени профиля отбрасываем: «Cloup 💭» зовут просто «Cloup»
+    called = {" ".join(re.sub(r"[^\w\s-]+", " ", n).split()) for n in called}
+    variants = [re.escape(n) + "(?:а|у|ом|е|ы)?" for n in called if re.search(r"\w", n)]
     if me.get("username"):
         variants.append("@" + re.escape(me["username"]))
+    if not variants:
+        return False
     return bool(re.search(rf"(?<!\w)(?:{'|'.join(variants)})(?!\w)", text, flags=re.I))
 
 
@@ -474,7 +482,7 @@ def answer(chat_id, msg):
         if wants_members:
             prompt += (f" {features.members_info(chat_id)} Перечисляй только этих людей и честно скажи, "
                        "что полный список Telegram ботам не даёт.")
-        system["content"] = f"{prompt} {extra}".strip()
+        system["content"] = f"{prompt}{features.bots_info(chat_id)} {extra}".strip()
         text = f"Недавняя переписка чата (только для справки):\n{lines}\n\nСообщение тебе:\n{text}"
     if photo or image:
         image = base64.b64encode(image or download(photo[-1]["file_id"])).decode()
@@ -537,6 +545,7 @@ def handle_update(update):
     if group and not bot_author:
         bot_streak[chat_id] = 0  # человек написал: перепалке можно начаться заново
     if group:
+        features.note_bots(chat_id, msg)
         called = addressed(msg)
         if not edited and not parse_command(msg):  # команды в переписку не записываем
             features.record(chat_id, msg)
