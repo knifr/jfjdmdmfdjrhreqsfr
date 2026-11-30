@@ -188,7 +188,10 @@ def draw(who, prompt):
                         f"monochrome, no color, no text. Subject: {english[:800]}", "steps": 4})
     if not r.ok:
         log.error("Cloudflare: %s %s", r.status_code, r.text[:500])
-        raise BotError("Карандаш сломался. Попробуй другое описание или позже.")
+        last_draw.pop(who, None)  # неудачная попытка не должна заставлять ждать
+        if r.status_code == 429:
+            raise BotError("Карандаши на сегодня кончились, попробуй завтра.")
+        raise BotError(f"Карандаш сломался (код {r.status_code}). Попробуй позже.")
     if r.headers.get("Content-Type", "").startswith("image/"):
         image = r.content
     else:
