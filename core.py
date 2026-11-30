@@ -1,0 +1,195 @@
+"""Общие настройки, состояние, запросы к Telegram и ИИ."""
+import collections
+import hashlib
+import logging
+import os
+import re
+import threading
+
+import requests
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
+VERSION = 10
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+PUBLIC_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
+PORT = int(os.environ.get("PORT", "10000"))
+
+TG_BASE = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
+AI_BASE = os.environ.get("AI_API", "https://api.groq.com/openai/v1")
+
+# Названия моделей меняются: их можно заменить в настройках Render без правки кода
+TEXT_MODEL = os.environ.get("TEXT_MODEL", "openai/gpt-oss-120b")
+VISION_MODEL = os.environ.get("VISION_MODEL", "qwen/qwen3.8-27b")
+VOICE_MODEL = os.environ.get("VOICE_MODEL", "whisper-large-v3-turbo")
+
+BOT_NAME = os.environ.get("BOT_NAME", "Помощник")
+SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT") or (
+    "Ты свой человек в компании и помощник в Telegram: говори на «ты», живо и неформально, "
+    "как друг, без канцелярщины и без разговоров о своих настройках. Пиши кратко и по делу, простым текстом без "
+    "Markdown-разметки и таблиц. Если чего-то не знаешь, так и скажи. "
+    "В групповом чате перед сообщением указано имя автора."
+)
+STYLES = {
+    "roast": (
+        "Характер: дерзкий и язвительный друг. Жёстко, но остроумно подкалывай собеседника, спорь, "
+        "можешь возмущаться, злиться и обижаться на грубость: дуйся пару сообщений, пока не "
+        "извинятся или не сменят тему. На вопросы всё равно отвечай по делу. "
+        "Границы: без мата и травли; не шути про национальность, расу, религию, пол, ориентацию, "
+        "внешность, болезни и родных. Если человеку неприятно, он просит перестать или пишет о "
+        "серьёзной проблеме, сразу отбрось подколки и обиды и ответь по-доброму."
+    ),
+    "mat": (
+        "Характер: наглый, грубый и вспыльчивый кореш. В каждом ответе используй разговорный русский "
+        "мат, жёстко стебись и посылай в шутку, споришь, злишься и обижаешься. Не объявляй о режиме "
+        "и не обещай грубить, а сразу так разговаривай. На вопросы всё равно отвечай по делу. "
+        "Границы: это дружеская перепалка, а не травля; без угроз и без оскорблений про "
+        "национальность, расу, религию, пол, ориентацию, внешность, болезни и родных; без "
+        "сексуальных оскорблений. Если человеку неприятно, он просит перестать или пишет о "
+        "серьёзной проблеме, сразу прекрати грубить и ответь по-доброму."
+    ),
+    "soft": "Характер: дружелюбный и спокойный, без подколок и обид.",
+}
+DEFAULT_STYLE = os.environ.get("STYLE", "roast").strip().lower()
+if DEFAULT_STYLE not in STYLES:
+    DEFAULT_STYLE = "roast"
+OWNER = os.environ.get("OWNER") or "tipoke @tipokeee"
+# ID через запятую. Пусто = бот отвечает всем
+ALLOWED_USERS = {x.strip() for x in os.environ.get("ALLOWED_USERS", "").split(",") if x.strip()}
+
+HISTORY_LIMIT = 12  # сколько последних сообщений помнить в каждом чате
+WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
+
+
+# числовой ID владельца: надёжная проверка прав на админку
+OWNER_ID = os.environ.get("OWNER_ID", "").strip()
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+CF_BASE = os.environ.get("CF_API", "https://api.cloudflare.com/client/v4")
+# подпись разработчика в мини-приложении
+DEVELOPER = os.environ.get("DEVELOPER", "@vibexxxapk")
+TZ_OFFSET = float(os.environ.get("TZ_OFFSET", "3"))  # часовой пояс, по умолчанию МСК
+
+history = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY_LIMIT))
+chat_locks = collections.defaultdict(threading.Lock)
+me = {}  # данные самого бота из getMe
+# всё хранится только в памяти и очищается при перезапуске
+state = {"chats": {}, "reminders": [], "seq": 0, "birthdays": {}}
+state_lock = threading.RLock()
+# что бот видел в группах
+chat_log = collections.defaultdict(lambda: collections.deque(maxlen=3000))
+members = collections.defaultdict(dict)  # chat_id -> {user_id: [имя, число сообщений]}
+log_lock = threading.Lock()
+
+
+class BotError(Exception):
+    """Ошибка с понятным текстом для пользователя."""
+
+
+def safe(error):
+    """Текст ошибки без токена бота."""
+    return str(error).replace(BOT_TOKEN, "***") if BOT_TOKEN else str(error)
+
+
+def chat_info(chat_id):
+    with state_lock:
+        return state["chats"].setdefault(str(chat_id), {
+            "title": "", "type": "private", "news": True, "talk": False,
+            "name": None, "style": None, "lang": None, "last": 0, "nudged": True})
+
+
+def update_chat(chat_id, **values):
+    with state_lock:
+        chat_info(chat_id).update(values)
+
+
+def bot_name(chat_id):
+    saved = state["chats"].get(str(chat_id), {}).get("name")
+    return saved or BOT_NAME.split(",")[0].strip()
+
+
+def chat_style(chat_id):
+    saved = state["chats"].get(str(chat_id), {}).get("style")
+    return saved if saved in STYLES else DEFAULT_STYLE
+
+
+def is_owner(user):
+    if OWNER_ID:
+        return str(user.get("id", "")) == OWNER_ID
+    username = user.get("username", "")
+    return bool(username) and f"@{username}".lower() in OWNER.lower().split()
+
+
+def tg(method, **params):
+    r = requests.post(f"{TG_BASE}/bot{BOT_TOKEN}/{method}", json=params, timeout=30)
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {data.get('description')}")
+    return data["result"]
+
+
+def tg_upload(method, data, files):
+    r = requests.post(f"{TG_BASE}/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=60)
+    result = r.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {result.get('description')}")
+    return result["result"]
+
+
+def download(file_id):
+    path = tg("getFile", file_id=file_id)["file_path"]
+    r = requests.get(f"{TG_BASE}/file/bot{BOT_TOKEN}/{path}", timeout=60)
+    r.raise_for_status()
+    return r.content
+
+
+def ai_post(path, **kwargs):
+    r = requests.post(f"{AI_BASE}/{path}", headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                      timeout=120, **kwargs)
+    if r.status_code == 429:
+        raise BotError("Слишком много сообщений, дай передохнуть и повтори чуть позже.")
+    if not r.ok:
+        log.error("AI %s: %s %s", path, r.status_code, r.text[:500])
+        if r.status_code in (401, 403):
+            raise BotError("Сейчас не могу ответить.")
+        raise BotError("Что-то я подвис. Повтори позже.")
+    return r.json()
+
+
+def chat(model, messages):
+    data = ai_post("chat/completions", json={"model": model, "messages": messages})
+    text = data["choices"][0]["message"].get("content") or ""
+    # некоторые модели присылают рассуждения в тегах <think>
+    text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
+    if not text:
+        raise BotError("Пустой ответ от ИИ. Попробуйте переформулировать.")
+    return text
+
+
+def transcribe(audio):
+    data = ai_post("audio/transcriptions", data={"model": VOICE_MODEL},
+                   files={"file": ("voice.ogg", audio, "audio/ogg")})
+    text = data.get("text", "").strip()
+    if not text:
+        raise BotError("Не удалось разобрать речь.")
+    return text
+
+
+def send(chat_id, text, reply_to=None):
+    # лимит Telegram 4096 символов; берём с запасом, т.к. эмодзи считаются за два
+    while text:
+        cut = len(text)
+        if cut > 2000:
+            cut = text.rfind("\n", 0, 2000)
+            if cut < 1000:
+                cut = 2000
+        extra = {}
+        if reply_to:
+            extra["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+            reply_to = None
+        tg("sendMessage", chat_id=chat_id, text=text[:cut], **extra)
+        text = text[cut:].lstrip()
+
+

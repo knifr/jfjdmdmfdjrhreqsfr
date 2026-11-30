@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Cloup</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:#000;color:#eee;font:16px/1.35 Roboto,system-ui,sans-serif;overflow:hidden}
+body{display:flex;flex-direction:column;height:var(--tg-viewport-stable-height,100%)}
+button,input,textarea{font:inherit;color:inherit;border:0;background:none;outline:0}
+button{cursor:pointer}button:disabled{opacity:.45}
+button:focus-visible{outline:2px solid #888;outline-offset:2px}
+svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+header{display:flex;align-items:center;justify-content:space-between;padding:10px 8px}
+header button{width:44px;height:44px;display:grid;place-items:center}
+h1{font-size:19px;margin:0}
+main{flex:1;overflow-y:auto;position:relative;padding:0 14px}
+.page{display:none;min-height:100%}.page.active{display:flex;flex-direction:column}
+.logo{border-radius:50%;border:1px solid #333;background:#000 center/cover var(--logo)}
+#welcome{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;min-height:220px}
+#welcome .logo{width:92px;height:92px;position:relative;z-index:1}
+#welcome h2{font-size:22px;margin:30px 0 0;position:relative;z-index:1}
+.ring{position:absolute;border-radius:50%;border:solid #171717;animation:float 7s ease-in-out infinite alternate}
+@keyframes float{to{transform:translateY(-14px)}}
+@media(prefers-reduced-motion:reduce){.ring{animation:none}}
+#messages{display:flex;flex-direction:column;gap:10px;padding:8px 0}
+.msg{white-space:pre-wrap;overflow-wrap:anywhere;max-width:88%;align-self:flex-start;padding:4px 2px}
+.msg.mine{align-self:flex-end;background:#222;border-radius:20px;padding:10px 14px}
+.msg img{display:block;width:100%;border-radius:16px;background:#fff}
+.msg button{display:block;border:1px solid #333;border-radius:20px;padding:6px 14px;margin:6px 0 12px;font-size:14px}
+footer{padding:8px 10px calc(10px + env(safe-area-inset-bottom))}
+#cards{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+#cards button{text-align:left;background:#0d0d0d;border:1px solid #242424;border-radius:16px;padding:11px 14px}
+#cards b{display:block;font-size:15px}
+#cards span,small{display:block;color:#888;font-size:13px}
+.bar{display:flex;align-items:flex-end;gap:4px;background:#1c1c1c;border-radius:30px;padding:7px}
+.bar>button{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;flex:none}
+#text{flex:1;min-width:0;resize:none;height:44px;max-height:110px;padding:11px 4px}
+#action{background:#fff;color:#000}
+#action.rec{background:#e5484d;color:#fff}
+#status{color:#999;font-size:13px;text-align:center;min-height:0;padding:0 12px}
+#status:not(:empty){padding:6px 12px}
+.card{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#111;border-radius:18px;padding:14px;margin-bottom:9px;overflow-wrap:anywhere}
+.card>div:first-child{flex:1;min-width:150px}
+.pill{border:1px solid #333;border-radius:30px;padding:9px 16px;font-size:15px}
+.pill.on{background:#fff;color:#000;border-color:#fff}
+.field{width:100%;background:#1c1c1c;border-radius:14px;padding:12px 14px}
+.msg pre{background:#111;border-radius:12px;padding:10px;max-height:240px;overflow:auto;font-size:12px;white-space:pre;margin:8px 0 0}
+#viewer{position:fixed;inset:0;z-index:10;background:#000;display:flex;flex-direction:column}
+#viewer button{margin:8px;align-self:flex-end}
+#viewer iframe{flex:1;border:0;background:#fff;width:100%}
+#lang{background:#111;border:1px solid #333;border-radius:30px;padding:9px 14px}
+#sign{color:#888;text-align:center;font-size:14px;padding:26px 0}
+#shade{position:fixed;inset:0;z-index:5;background:#000a;opacity:0;visibility:hidden;transition:.2s}
+aside{position:fixed;z-index:6;inset:0 auto 0 0;width:78%;max-width:320px;background:#111;display:flex;flex-direction:column;padding:14px 10px;transform:translateX(-100%);visibility:hidden;transition:.22s}
+body.menu #shade{opacity:1;visibility:visible}body.menu aside{transform:none;visibility:visible}
+.who{display:flex;align-items:center;gap:12px;padding:6px 12px 26px;font-size:19px;font-weight:700}
+.who .logo{width:36px;height:36px}
+aside nav button{display:flex;align-items:center;gap:16px;width:100%;padding:12px 14px;border-radius:14px;text-align:left}
+aside nav button.active{background:#242424}
+.dev{margin-top:auto;border-top:1px solid #262626;padding:14px 12px 4px;display:flex;gap:12px;align-items:center}
+.dev .logo{width:34px;height:34px}
+</style>
+</head>
+<body>
+<svg style="display:none" aria-hidden="true">
+<symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h11"/></symbol>
+<symbol id="i-new" viewBox="0 0 24 24"><path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5M9 15l1-4 8-8 3 3-8 8z"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a9 8 0 0 1-13 7l-5 2 2-5a8 8 0 0 1-1-4 8.5 8 0 0 1 17 0z"/></symbol>
+<symbol id="i-set" viewBox="0 0 24 24"><path d="M3 8h10M19 8h2M3 16h2M11 16h10"/><circle cx="16" cy="8" r="2.5"/><circle cx="8" cy="16" r="2.5"/></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 10a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7M10 21h4"/></symbol>
+<symbol id="i-news" viewBox="0 0 24 24"><path d="M4 10v4h4l9 5V5l-9 5zM20 9v6"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
+</svg>
+<header>
+<button id="menu" aria-label="Меню"><svg><use href="#i-menu"/></svg></button>
+<h1 id="title">Cloup</h1>
+<button class="new" aria-label="Новый чат"><svg><use href="#i-new"/></svg></button>
+</header>
+<main>
+<div class="page active" id="chat">
+<div id="welcome">
+<i class="ring" style="width:46px;height:46px;border-width:5px;top:6%;left:47%"></i>
+<i class="ring" style="width:80px;height:80px;border-width:8px;top:34%;left:6%;animation-delay:-2s"></i>
+<i class="ring" style="width:106px;height:106px;border-width:10px;top:54%;right:0;animation-delay:-4s"></i>
+<i class="ring" style="width:58px;height:58px;border-width:6px;top:66%;left:34%;animation-delay:-1s"></i>
+<div class="logo"></div><h2>Чем помочь?</h2>
+</div>
+<div id="messages" aria-live="polite"></div>
+</div>
+<div class="page" id="remind">
+<div class="card"><input class="field" id="remindText" maxlength="500" placeholder="завтра в 8:00 про пары"><button class="pill" id="remindSend">Поставить</button></div>
+<div id="reminders"></div>
+</div>
+<div class="page" id="settings">
+<div class="card"><div>Характер<small>Как со мной разговаривать</small></div><div id="styles"></div></div>
+<div class="card"><div>Язык<small>На каком отвечать</small></div><select id="lang" aria-label="Язык"></select></div>
+<div class="card"><div>Новости<small>Сообщения от владельца</small></div><button class="pill" id="news"></button></div>
+<div class="card"><div>Писать первым<small>Если долго тихо</small></div><button class="pill" id="talk"></button></div>
+<div class="card" id="voiceCard"><div>Озвучивать ответы<small>Отвечать голосом</small></div><button class="pill" id="speak"></button></div>
+<div class="card"><div>Чат<small>Удалить переписку</small></div><button class="pill" id="clear">Очистить</button></div>
+<div id="sign"></div>
+</div>
+<div class="page" id="admin">
+<div class="card"><textarea class="field" id="newsText" rows="5" maxlength="3500" placeholder="Текст новости"></textarea><button class="pill" id="newsSend">Разослать</button></div>
+<small id="stats"></small>
+<div id="chats"></div>
+</div>
+</main>
+<div id="status" role="status"></div>
+<footer id="composer">
+<div id="cards">
+<button data-fill="найди трек "><b>Найти трек</b><span>по названию</span></button>
+<button data-fill="нарисуй "><b>Нарисовать</b><span>карандашом</span></button>
+<button data-fill="Сделай конспект: "><b>Конспект</b><span>из текста или фото</span></button>
+<button id="photo"><b>Фото</b><span>текст и задачи</span></button>
+</div>
+<div class="bar">
+<button id="attach" aria-label="Прикрепить файл"><svg><use href="#i-plus"/></svg></button>
+<textarea id="text" rows="1" maxlength="3500" placeholder="Спросите Cloup" aria-label="Сообщение"></textarea>
+<button id="action" aria-label="Записать голос"><svg><use id="actionIcon" href="#i-mic"/></svg></button>
+</div>
+<input type="file" id="file" hidden>
+</footer>
+<div id="viewer" hidden><button class="pill" id="closeViewer">Закрыть</button><iframe sandbox="allow-scripts allow-modals" title="Открытый файл"></iframe></div>
+<div id="shade"></div>
+<aside aria-label="Меню">
+<div class="who"><span class="logo"></span>Cloup</div>
+<nav>
+<button class="new"><svg><use href="#i-new"/></svg>Новый чат</button>
+<button data-page="chat" class="active"><svg><use href="#i-chat"/></svg>Чат</button>
+<button data-page="remind"><svg><use href="#i-bell"/></svg>Напоминания</button>
+<button data-page="settings"><svg><use href="#i-set"/></svg>Настройки</button>
+<button data-page="admin" id="adminTab" hidden><svg><use href="#i-news"/></svg>Админ</button>
+</nav>
+<div class="dev"><span class="logo"></span><div><span id="developer"></span><small>разработчик</small></div></div>
+</aside>
+<script>
+document.documentElement.style.setProperty("--logo", "url(data:image/jpeg;base64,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)");
+const tg = window.Telegram && window.Telegram.WebApp;
+const $ = id => document.getElementById(id);
+const all = q => document.querySelectorAll(q);
+const make = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text || ""; if (cls) e.className = cls; return e; };
+const say = text => { $("status").textContent = text || ""; };
+const store = {get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }};
+let profile = {style: "roast", news: false, talk: false}, busy = false, recorder = null, speaking = store.get("speak") === "1";
+if (tg) {
+  tg.ready(); tg.expand();
+  if (tg.isVersionAtLeast("6.1")) { tg.setHeaderColor("#000000"); tg.setBackgroundColor("#000000"); }
+}
+
+async function api(action, data) {
+  const response = await fetch("/api/" + action, {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({initData: tg ? tg.initData : "", ...data})});
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Ошибка");
+  return result;
+}
+async function run(button, work) {
+  if (button) button.disabled = true;
+  say("Секунду…");
+  try { say(await work()); }
+  catch (e) { say(e instanceof TypeError ? "Нет связи с ботом, повтори чуть позже." : e.message); }
+  finally { if (button) button.disabled = false; }
+}
+function ask(message, text, important) {
+  if (tg && tg.isVersionAtLeast("6.2")) tg.showConfirm(message, ok => ok && important()); else if (confirm(message)) important();
+}
+function open(url) { if (tg && tg.openLink) tg.openLink(url); else window.open(url, "_blank"); }
+
+function show(page) {
+  all(".page, aside nav button").forEach(e => e.classList.remove("active"));
+  $(page).classList.add("active");
+  document.querySelector(`[data-page="${page}"]`).classList.add("active");
+  $("title").textContent = {chat: "Cloup", remind: "Напоминания", settings: "Настройки", admin: "Админ"}[page];
+  $("composer").hidden = page !== "chat";
+  document.body.classList.remove("menu"); say("");
+  if (page === "admin") run(null, loadAdmin);
+}
+$("menu").onclick = () => document.body.classList.add("menu");
+$("shade").onclick = () => document.body.classList.remove("menu");
+all("[data-page]").forEach(b => b.onclick = () => show(b.dataset.page));
+
+function started(yes) { $("welcome").hidden = yes; $("cards").hidden = yes; }
+function newChat() {
+  if (busy) return;
+  show("chat");
+  run(null, async () => { await api("reset"); $("messages").replaceChildren(); started(false); });
+}
+all(".new").forEach(b => b.onclick = newChat);
+$("clear").onclick = () => ask("Удалить переписку?", "", newChat);
+
+function bubble(node) { $("messages").append(node); node.scrollIntoView({block: "end"}); }
+function answer(data) {
+  const box = make("div", data.reply, "msg");
+  if (data.image) { const img = new Image(); img.alt = "Рисунок"; img.src = "data:image/jpeg;base64," + data.image; img.onload = () => img.scrollIntoView({block: "end"}); box.append(img); }
+  if (data.tracks) {
+    if (!data.tracks.length) box.append(make("div", "В каталоге не нашёл."));
+    for (const t of data.tracks) {
+      box.append(make("div", t.artist + " — " + t.title));
+      const link = make("button", t.preview ? "▶ Отрывок" : "Открыть в iTunes"); link.onclick = () => open(t.preview || t.url); box.append(link);
+      if (t.preview) { const store_ = make("button", "Открыть в iTunes"); store_.onclick = () => open(t.url); box.append(store_); }
+    }
+    const ya = make("button", "Искать в Яндекс Музыке"); ya.onclick = () => open(data.yandex); box.append(ya);
+    box.append(make("small", "Отрывки предоставлены iTunes"));
+  }
+  if (data.code) {
+    const button = make("button", "Открыть файл"); button.onclick = () => openFile(data.code);
+    box.append(make("pre", data.code), button);
+  }
+  bubble(box);
+  if (data.code && data.open) openFile(data.code);
+  if (speaking && data.reply && window.speechSynthesis) { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(data.reply); u.lang = /[а-яё]/i.test(data.reply) ? "ru-RU" : "en-US"; speechSynthesis.speak(u); }
+}
+function openFile(code) {
+  document.querySelector("#viewer iframe").srcdoc = code; $("viewer").hidden = false;
+}
+$("closeViewer").onclick = () => { $("viewer").hidden = true; document.querySelector("#viewer iframe").srcdoc = ""; };
+async function submit(action, data, shown) {
+  if (busy) return false;
+  busy = true; $("action").disabled = $("attach").disabled = true;
+  let ok = false;
+  await run(null, async () => {
+    const result = await api(action, data);
+    started(true); bubble(make("div", shown, "msg mine")); answer(result); ok = true;
+  });
+  busy = false; $("action").disabled = $("attach").disabled = false;
+  return ok;
+}
+function refresh() {
+  const box = $("text"), has = box.value.trim() !== "";
+  $("actionIcon").setAttribute("href", recorder ? "#i-stop" : has ? "#i-up" : "#i-mic");
+  $("action").setAttribute("aria-label", recorder ? "Остановить запись" : has ? "Отправить" : "Записать голос");
+  $("action").classList.toggle("rec", !!recorder);
+  box.style.height = "44px"; box.style.height = Math.min(box.scrollHeight, 110) + "px";
+}
+$("text").oninput = refresh;
+async function sendText(text) { if (await submit("chat", {text}, text)) { $("text").value = ""; refresh(); } }
+const base64 = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(",")[1] || ""); r.onerror = no; r.readAsDataURL(blob); });
+
+async function record() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) return say("Здесь микрофон недоступен. Отправь голосовое боту в чат.");
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
+  catch (e) { return say("Нет доступа к микрофону. Отправь голосовое боту в чат."); }
+  const parts = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => parts.push(e.data);
+  recorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop()); recorder = null; refresh();
+    await run($("action"), async () => { const r = await api("voice", {data: await base64(new Blob(parts))}); $("text").value = r.text; refresh(); return "Проверь текст и отправь"; });
+  };
+  recorder.start(); refresh(); say("Говори, потом нажми «стоп»");
+}
+$("action").onclick = () => {
+  if (recorder) return recorder.stop();
+  const text = $("text").value.trim();
+  if (text) sendText(text); else record();
+};
+$("attach").onclick = () => { $("file").accept = ""; $("file").click(); };
+$("photo").onclick = () => { $("file").accept = "image/*"; $("file").click(); };
+$("file").onchange = async () => {
+  const file = $("file").files[0], text = $("text").value.trim();
+  $("file").value = "";
+  if (!file) return;
+  if (file.size > 5 * 1024 * 1024) return say("В приложении файлы до 5 МБ. Побольше пришли боту в чат.");
+  const data = await base64(file);
+  if (await submit("file", {name: file.name, mime: file.type, data, text}, "📎 " + file.name + (text ? "\n" + text : ""))) { $("text").value = ""; refresh(); }
+};
+all("[data-fill]").forEach(b => b.onclick = () => { $("text").value = b.dataset.fill; refresh(); $("text").focus(); });
+
+function showReminders(list) {
+  $("reminders").replaceChildren(...(list.length ? list.map(r => {
+    const card = make("div", "", "card"), info = make("div", r.text), remove = make("button", "Удалить", "pill");
+    info.append(make("small", r.when));
+    remove.onclick = () => run(remove, async () => { showReminders((await api("delremind", {id: r.id})).reminders); });
+    card.append(info, remove); return card;
+  }) : [make("small", "Напоминаний пока нет")]));
+}
+$("remindSend").onclick = () => run($("remindSend"), async () => {
+  const data = await api("remind", {text: $("remindText").value});
+  showReminders(data.reminders); $("remindText").value = ""; return data.message;
+});
+document.querySelector('[data-page="remind"]').addEventListener("click", () => run(null, async () => { showReminders((await api("me")).reminders); }));
+
+const STYLE_NAMES = [["mat", "С матом"], ["roast", "Подколки"], ["soft", "Спокойный"]];
+function drawSettings() {
+  $("lang").value = profile.lang || "auto";
+  $("styles").replaceChildren(...STYLE_NAMES.map(([value, label]) => {
+    const b = make("button", label, "pill" + (profile.style === value ? " on" : ""));
+    b.onclick = () => run(b, async () => { await api("settings", {style: value}); profile.style = value; drawSettings(); return "Сохранено"; });
+    return b;
+  }));
+  for (const key of ["news", "talk"]) { $(key).textContent = profile[key] ? "Вкл" : "Выкл"; $(key).classList.toggle("on", profile[key]); }
+  $("speak").textContent = speaking ? "Вкл" : "Выкл"; $("speak").classList.toggle("on", speaking);
+}
+for (const key of ["news", "talk"]) $(key).onclick = () => run($(key), async () => { await api("settings", {[key]: !profile[key]}); profile[key] = !profile[key]; drawSettings(); return "Сохранено"; });
+for (const [value, label] of [["auto", "Авто"], ["ru", "Русский"], ["en", "English"], ["tt", "Татарча"], ["chm", "Марийский"], ["uk", "Українська"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["it", "Italiano"], ["tr", "Türkçe"], ["kk", "Қазақша"], ["uz", "Oʻzbekcha"], ["zh", "中文"], ["ja", "日本語"]]) $("lang").add(new Option(label, value));
+$("lang").onchange = () => run($("lang"), async () => { await api("settings", {lang: $("lang").value}); profile.lang = $("lang").value; return "Сохранено"; });
+$("speak").onclick = () => { speaking = !speaking; store.set("speak", speaking ? "1" : "0"); if (!speaking) speechSynthesis.cancel(); drawSettings(); };
+$("voiceCard").hidden = !window.speechSynthesis;
+
+async function loadAdmin() {
+  const data = await api("admin_stats");
+  $("stats").textContent = "Чатов: " + data.chats.length + ", напоминаний: " + data.reminders;
+  $("chats").replaceChildren(...data.chats.map(c => {
+    const card = make("div", "", "card"), info = make("div", c.title);
+    info.append(make("small", (c.group ? "Группа" : "Личка") + (c.news ? "" : ", без новостей")));
+    card.append(info);
+    for (const [value, label] of STYLE_NAMES) {
+      const b = make("button", label, "pill" + (c.style === value ? " on" : ""));
+      b.onclick = () => run(b, async () => { await api("admin_set", {id: c.id, style: value}); await loadAdmin(); return "Сохранено"; });
+      card.append(b);
+    }
+    const talk = make("button", "Пишет первым: " + (c.talk ? "да" : "нет"), "pill");
+    talk.onclick = () => run(talk, async () => { await api("admin_set", {id: c.id, talk: !c.talk}); await loadAdmin(); return "Сохранено"; });
+    card.append(talk); return card;
+  }));
+}
+$("newsSend").onclick = () => {
+  const text = $("newsText").value.trim();
+  if (!text) return say("Напиши текст новости.");
+  ask("Разослать новость?", text, () => run($("newsSend"), async () => { const r = await api("admin_broadcast", {text}); $("newsText").value = ""; return r.message; }));
+};
+drawSettings(); showReminders([]);
+run(null, async () => {
+  profile = await api("me");
+  $("developer").textContent = profile.developer;
+  $("sign").textContent = "Cloup " + profile.version + " · разработчик " + profile.developer;
+  $("adminTab").hidden = !profile.owner;
+  drawSettings(); showReminders(profile.reminders);
+});
+</script>
+</body>
+</html>
