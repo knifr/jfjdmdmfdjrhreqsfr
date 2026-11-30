@@ -5,12 +5,13 @@ import logging
 import os
 import re
 import threading
+import time
 
 import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
-VERSION = 10
+VERSION = 12
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -24,6 +25,12 @@ AI_BASE = os.environ.get("AI_API", "https://api.groq.com/openai/v1")
 TEXT_MODEL = os.environ.get("TEXT_MODEL", "openai/gpt-oss-120b")
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen/qwen3.8-27b")
 VOICE_MODEL = os.environ.get("VOICE_MODEL", "whisper-large-v3-turbo")
+# запасные модели на случай, когда у основной кончился лимит (через запятую)
+FALLBACK_MODELS = [m.strip() for m in os.environ.get(
+    "FALLBACK_MODELS", "openai/gpt-oss-20b,qwen/qwen3.8-27b").split(",") if m.strip()]
+MAX_WAIT = float(os.environ.get("MAX_WAIT", "30"))  # столько секунд можно ждать лимит
+HISTORY_CHARS = 6000  # сколько символов прошлого диалога уходит в один запрос
+INPUT_CHARS = 14000
 
 BOT_NAME = os.environ.get("BOT_NAME", "Помощник")
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT") or (
@@ -145,21 +152,107 @@ def download(file_id):
     return r.content
 
 
+class RateLimited(BotError):
+    def __init__(self, wait):
+        super().__init__(limit_message(wait))
+        self.wait = wait
+
+
+class ModelGone(BotError):
+    pass
+
+
+def limit_message(wait):
+    if wait < 90:
+        return f"Лимит ИИ забит, напиши через {int(wait) + 1} сек."
+    if wait < 3600:
+        return f"Лимит ИИ забит, напиши через {int(wait // 60) + 1} мин."
+    return f"Дневной лимит ИИ кончился, вернусь примерно через {int(wait // 3600) + 1} ч."
+
+
 def ai_post(path, **kwargs):
     r = requests.post(f"{AI_BASE}/{path}", headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
                       timeout=120, **kwargs)
     if r.status_code == 429:
-        raise BotError("Слишком много сообщений, дай передохнуть и повтори чуть позже.")
+        try:
+            wait = float(r.headers.get("retry-after", ""))
+        except ValueError:
+            wait = 60
+        raise RateLimited(wait)
     if not r.ok:
         log.error("AI %s: %s %s", path, r.status_code, r.text[:500])
+        if r.status_code == 404:
+            raise ModelGone("Сейчас не могу ответить.")
         if r.status_code in (401, 403):
             raise BotError("Сейчас не могу ответить.")
+        if r.status_code == 413:
+            raise BotError("Слишком много текста за раз, сократи.")
         raise BotError("Что-то я подвис. Повтори позже.")
     return r.json()
 
 
+def with_limits(models, call):
+    """Пробует модели по очереди (лимиты у каждой свои); если заняты все, недолго ждёт."""
+    waited = 0
+    while True:
+        waits, gone = [], None
+        for model in models:
+            try:
+                return call(model)
+            except RateLimited as e:
+                log.warning("Лимит модели %s, освободится через %s с", model, e.wait)
+                waits.append(e.wait)
+            except ModelGone as e:
+                gone = e
+        if not waits:
+            raise gone
+        wait = max(min(waits), 1)
+        if waited + wait > MAX_WAIT:
+            raise BotError(limit_message(wait))
+        time.sleep(wait)
+        waited += wait
+
+
+def text_size(message):
+    content = message["content"]
+    if isinstance(content, str):
+        return len(content)
+    return sum(len(part.get("text", "")) for part in content)
+
+
+def fit(messages):
+    """Урезает память диалога: на бесплатном тарифе мало токенов в минуту."""
+    if len(messages) < 3:
+        return messages
+    system, *old, last = messages
+    left = min(HISTORY_CHARS, INPUT_CHARS - text_size(system) - text_size(last))
+    kept = []
+    for age, message in enumerate(reversed(old)):
+        if left < 200:
+            break
+        # последний обмен нужен почти целиком, старые реплики — кратко
+        text = message["content"][:min(4000 if age < 2 else 700, left)]
+        left -= len(text)
+        kept.append({**message, "content": text})
+    return [system, *reversed(kept), last]
+
+
 def chat(model, messages):
-    data = ai_post("chat/completions", json={"model": model, "messages": messages})
+    messages = fit(messages)
+    models = [model]
+    if model == TEXT_MODEL:
+        models += [m for m in FALLBACK_MODELS if m != model]
+
+    def call(name):
+        body = {"model": name, "messages": messages}
+        # короткие рассуждения тратят меньше лимита
+        if name.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "low"
+        elif name != model and name.startswith("qwen/"):
+            body["reasoning_effort"] = "none"
+        return ai_post("chat/completions", json=body)
+
+    data = with_limits(models, call)
     text = data["choices"][0]["message"].get("content") or ""
     # некоторые модели присылают рассуждения в тегах <think>
     text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
@@ -169,8 +262,10 @@ def chat(model, messages):
 
 
 def transcribe(audio):
-    data = ai_post("audio/transcriptions", data={"model": VOICE_MODEL},
-                   files={"file": ("voice.ogg", audio, "audio/ogg")})
+    data = with_limits(
+        list(dict.fromkeys([VOICE_MODEL, "whisper-large-v3"])),
+        lambda model: ai_post("audio/transcriptions", data={"model": model},
+                              files={"file": ("voice.ogg", audio, "audio/ogg")}))
     text = data.get("text", "").strip()
     if not text:
         raise BotError("Не удалось разобрать речь.")
