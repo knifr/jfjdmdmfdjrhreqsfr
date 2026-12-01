@@ -88,6 +88,20 @@ def to_ogg(data):
             return f.read()
 
 
+def audio_clip(data):
+    """Первые 15 секунд звука для распознавания песни. None, если звука нет."""
+    with tempfile.TemporaryDirectory() as folder:
+        source, result = os.path.join(folder, "in.bin"), os.path.join(folder, "out.wav")
+        with open(source, "wb") as f:
+            f.write(data)
+        subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-i", source, "-vn", "-t", "15",
+                        "-ac", "1", "-ar", "22050", result], capture_output=True, timeout=60)
+        if not os.path.exists(result) or os.path.getsize(result) < 2000:
+            return None
+        with open(result, "rb") as f:
+            return f.read()
+
+
 def read_member(archive, name, budget):
     budget[0] -= archive.getinfo(name).file_size
     if budget[0] < 0:
