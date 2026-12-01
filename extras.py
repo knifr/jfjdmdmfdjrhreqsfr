@@ -31,6 +31,8 @@ LOOSE = re.compile(r"^\s*(?:\S+[\s,]+){0,2}?(?:найди|скинь|кинь)(?
 NOT_MUSIC = re.compile(r"(?:информац|инфу|инфо(?!\w)|погод|ссылк|код|решени|ответ|ошибк|фото|картинк|"
                        r"видео|рецепт|перевод|файл|сайт|номер|адрес|цен[уы]|курс|новост|деньг|"
                        r"в\s+интернет|(?:что|кто|где|как|все)(?!\w))", re.I)
+PICTURE = re.compile(r"^\s*(?:\S+[\s,]+){0,2}?(?:найди|скинь|кинь|покажи)(?:те)?(?:\s+мне)?\s+"
+                     r"(?:картинк[уи]|картиночк[уи]|фотк[уи]|фото(?:графи[юи])?|пикчу)(?!\w)(.*)", re.I | re.S)
 TRANSLIT = dict(zip("абвгдежзийклмнопрстуфхцчшщъыьэюя",
                     "a,b,v,g,d,e,zh,z,i,i,k,l,m,n,o,p,r,s,t,u,f,h,ts,ch,sh,sch,,i,,e,yu,ya".split(",")))
 tracks = collections.defaultdict(lambda: collections.deque(maxlen=300))  # треки каждого чата
@@ -105,6 +107,24 @@ def show_tracks(chat_id, results, yandex, query):
             else "В каталоге не нашёл. Поищи по кнопкам ниже.")
     tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
        reply_markup={"inline_keyboard": buttons})
+    return ""
+
+
+def picture_search(query):
+    q = requests.utils.quote(query.strip(" :,.!?—-«»\"\n")[:150])
+    return (f"https://yandex.ru/images/search?text={q}",
+            f"https://www.google.com/search?tbm=isch&q={q}")
+
+
+def picture_links(chat_id, msg, query):
+    """Картинки из интернета: кнопки поиска."""
+    name = query.strip(" :,.!?—-«»\"\n")[:150]
+    yandex, google = picture_search(name)
+    tg("sendMessage", chat_id=chat_id,
+       text=f"🖼 Картинки по запросу «{name}» — по кнопкам. А «нарисуй {name}» — нарисую сам.",
+       reply_parameters={"message_id": msg.get("message_id", 0), "allow_sending_without_reply": True},
+       reply_markup={"inline_keyboard": [[{"text": "Яндекс Картинки", "url": yandex},
+                                          {"text": "Google", "url": google}]]})
     return ""
 
 
