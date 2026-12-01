@@ -1,16 +1,19 @@
 """Музыка, дни рождения и оформление разбора чата."""
+import asyncio
 import collections
 import html
 import os
 import re
+import tempfile
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
 import requests
 
-from core import (OWNER_ID, TZ_OFFSET, BotError, log, log_lock, me, members, safe, send, state,
-                  state_lock, tg)
+import media
+from core import (AUDD_BASE, AUDD_TOKEN, OWNER_ID, TZ_OFFSET, BotError, log, log_lock, me, members, safe, send, state,
+                  state_lock, download, tg, transcribe)
 
 TZ = timezone(timedelta(hours=TZ_OFFSET))
 ITUNES = os.environ.get("ITUNES_API", "https://itunes.apple.com/search")
@@ -22,6 +25,14 @@ BIRTHDAY_CHAT = os.environ.get("BIRTHDAY_CHAT_ID", "").strip()
 # ---------- музыка
 TRACK = re.compile(r"^\s*(?:\S+[\s,]+){0,2}?(?:(?:найди|скинь|кинь|поищи|включи)(?:\s+мне)?\s+"
                    r"(?:трек|песню|музыку)|/track(?:@\w+)?)(?!\w)(.*)", re.I | re.S)
+# «найди …» без слова «трек»: музыка, только если такая действительно нашлась
+LOOSE = re.compile(r"^\s*(?:\S+[\s,]+){0,2}?(?:найди|скинь|кинь)(?:те)?(?:\s+мне)?(?!\w)(.*)",
+                   re.I | re.S)
+NOT_MUSIC = re.compile(r"(?:информац|инфу|инфо(?!\w)|погод|ссылк|код|решени|ответ|ошибк|фото|картинк|"
+                       r"видео|рецепт|перевод|файл|сайт|номер|адрес|цен[уы]|курс|новост|деньг|"
+                       r"в\s+интернет|(?:что|кто|где|как|все)(?!\w))", re.I)
+TRANSLIT = dict(zip("абвгдежзийклмнопрстуфхцчшщъыьэюя",
+                    "a,b,v,g,d,e,zh,z,i,i,k,l,m,n,o,p,r,s,t,u,f,h,ts,ch,sh,sch,,i,,e,yu,ya".split(",")))
 tracks = collections.defaultdict(lambda: collections.deque(maxlen=300))  # треки каждого чата
 search_times = collections.deque(maxlen=18)  # у iTunes лимит около 20 запросов в минуту
 
@@ -60,16 +71,23 @@ def search_music(query):
     return results, "https://music.yandex.ru/search?text=" + requests.utils.quote(query)
 
 
+def resend(chat_id, found):
+    for track in found[-3:]:
+        tg("sendAudio", chat_id=chat_id, audio=track["file_id"])
+    return ""
+
+
 def send_track(chat_id, msg, query):
     """Скидывает трек из чата, а если такого нет, ищет в каталоге iTunes."""
     query = clean_query(query)
     words = re.findall(r"\w+", query.lower())
     found = [t for t in tracks[chat_id] if words and all(w in t["search"] for w in words)]
     if found:
-        for track in found[-3:]:
-            tg("sendAudio", chat_id=chat_id, audio=track["file_id"])
-        return ""
-    results, yandex = search_music(query)
+        return resend(chat_id, found)
+    return show_tracks(chat_id, *search_music(query), query)
+
+
+def show_tracks(chat_id, results, yandex, query):
     lines, buttons = [], []
     for number, item in enumerate(results, 1):
         lines.append(f"{number}. <b>{html.escape(item['artist'])}</b> — {html.escape(item['title'])}")
@@ -78,11 +96,145 @@ def send_track(chat_id, msg, query):
             row.insert(0, {"text": f"▶ {number}. Отрывок", "url": item["preview"]})
         buttons.append(row)
     buttons.append([{"text": "Искать в Яндекс Музыке", "url": yandex}])
+    if query:
+        q = requests.utils.quote(query)
+        buttons.append([
+            {"text": "YouTube Music", "url": f"https://music.youtube.com/search?q={q}"},
+            {"text": "Spotify", "url": f"https://open.spotify.com/search/{q}"}])
     text = ("🎵 " + "\n".join(lines) + "\n\n<i>Отрывки предоставлены iTunes</i>" if lines
-            else "В каталоге не нашёл. Попробуй в Яндекс Музыке.")
+            else "В каталоге не нашёл. Поищи по кнопкам ниже.")
     tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
        reply_markup={"inline_keyboard": buttons})
     return ""
+
+
+def sound_words(text):
+    """Слова латиницей, чтобы «макан» совпадал с «MACAN»."""
+    latin = "".join(TRANSLIT.get(c, c) for c in text.lower().replace("ё", "е")).replace("c", "k")
+    return [w for w in re.findall(r"[a-z0-9]+", latin) if len(w) > 1]
+
+
+def hits(words, text):
+    have = sound_words(text)
+    return sum(any(h.startswith(w[:max(3, len(w) - 1)]) for h in have) for w in words)
+
+
+def loose_words(query):
+    query = query.strip(" :,.!?—-«»\"\n")[:150]
+    words = sound_words(query)
+    if not words or len(words) > 8 or NOT_MUSIC.match(query):
+        return query, []
+    return query, words
+
+
+def search_loose(query):
+    """(треки, ссылка), если по запросу нашлась музыка. Иначе None: это обычная просьба."""
+    query, words = loose_words(query)
+    if not words:
+        return None
+    try:
+        results, yandex = search_music(query)
+    except BotError:
+        return None
+    results = [r for r in results
+               if 2 * hits(words, f"{r['artist']} {r['title']}") >= len(words)]
+    return (results, yandex) if results else None
+
+
+def find_loose(chat_id, msg, query):
+    words = loose_words(query)[1]
+    local = [t for t in tracks[chat_id] if words and hits(words, t["search"]) == len(words)]
+    if local:
+        return resend(chat_id, local)
+    found = search_loose(query)
+    return show_tracks(chat_id, *found, loose_words(query)[0]) if found else None
+
+
+def spoken_search(chat_id, msg, speech):
+    """Просьба о музыке, сказанная голосом. None, если просят не об этом."""
+    wanted = TRACK.match(speech)
+    if wanted and wanted[1].strip(" .,!?"):
+        return send_track(chat_id, msg, wanted[1])
+    wanted = LOOSE.match(speech)
+    return find_loose(chat_id, msg, wanted[1]) if wanted else None
+
+
+def ask_audd(clip):
+    r = requests.post(AUDD_BASE, data={"api_token": AUDD_TOKEN},
+                      files={"file": ("clip.wav", clip, "audio/wav")}, timeout=40)
+    data = r.json()
+    if data.get("status") != "success":
+        raise RuntimeError(str(data.get("error"))[:300])
+    return data.get("result")
+
+
+def ask_shazam(clip):
+    """Бесплатное распознавание через библиотеку shazamio (неофициальный доступ к Shazam)."""
+    from shazamio import Shazam
+
+    async def recognize_file(path):
+        async with Shazam() as shazam:
+            return await asyncio.wait_for(shazam.recognize(path), 40)
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "clip.wav")
+        with open(path, "wb") as f:
+            f.write(clip)
+        track = (asyncio.run(recognize_file(path)) or {}).get("track") or {}
+    return {"artist": track.get("subtitle"), "title": track.get("title"), "song_link": track.get("url")}
+
+
+def identify(clip):
+    """Песня по звуку: словарь с artist и title или None."""
+    failed = 0
+    services = ([ask_audd] if AUDD_TOKEN else []) + [ask_shazam]
+    for service in services:
+        try:
+            result = service(clip)
+        except Exception as e:  # сторонняя библиотека может бросить что угодно
+            log.warning("Распознавание песни (%s): %s", service.__name__, safe(e))
+            failed += 1
+            continue
+        if result and result.get("artist") and result.get("title"):
+            return result
+    if failed == len(services):
+        raise BotError("Узнать песню по звуку сейчас не получается.")
+    return None
+
+
+def recognize(chat_id, msg, source):
+    """«Найди» на голосовое, музыку или видео."""
+    if source.get("file_size", 0) > 20 * 1024 * 1024:
+        raise BotError("Файл слишком большой, максимум 20 МБ.")
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+    data = download(source["file_id"])
+    clip = media.audio_clip(data)
+    if not clip:
+        raise BotError("Тут нет звука.")
+    problem = ""
+    try:
+        song = identify(clip)
+    except BotError as e:
+        song, problem = None, str(e)
+    if song:
+        link = str(song.get("song_link") or "")
+        extra = ({"reply_markup": {"inline_keyboard": [[{"text": "Где послушать", "url": link}]]}}
+                 if link.startswith("https://") else {})
+        tg("sendMessage", chat_id=chat_id, parse_mode="HTML", **extra,
+           text=f"🎧 Это <b>{html.escape(song['artist'])}</b> — {html.escape(song['title'])}")
+        return send_track(chat_id, msg, f"{song['artist']} {song['title']}")
+    # может, название просто проговорили
+    try:
+        speech = transcribe(media.to_ogg(data))
+    except BotError:
+        speech = ""
+    found = spoken_search(chat_id, msg, speech)
+    if found is None and len(speech.split()) <= 8:
+        found = find_loose(chat_id, msg, speech)
+    if found is not None:
+        return found
+    return problem or ("Не узнал. Дай кусок погромче на 10–15 секунд или напиши: "
+                       "найди исполнитель название.")
 
 
 # ---------- дни рождения
