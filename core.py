@@ -11,7 +11,7 @@ import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
-VERSION = 13
+VERSION = 15
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -36,7 +36,7 @@ BOT_NAME = os.environ.get("BOT_NAME", "Помощник")
 # боты, которых надо помнить и после перезапуска: «Мира @username; Другой @username»
 BOTS = os.environ.get("BOTS", "").strip()
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT") or (
-    "Ты свой человек в компании и помощник в Telegram: говори на «ты», живо и неформально, "
+    "Ты свой человек в компании в Telegram: говори на «ты», живо и неформально, "
     "как друг, без канцелярщины и без разговоров о своих настройках. Пиши кратко и по делу, простым текстом без "
     "Markdown-разметки и таблиц. Если чего-то не знаешь, так и скажи. "
     "В групповом чате перед сообщением указано имя автора."
@@ -59,7 +59,10 @@ STYLES = {
         "сексуальных оскорблений. Если человеку неприятно, он просит перестать или пишет о "
         "серьёзной проблеме, сразу прекрати грубить и ответь по-доброму."
     ),
-    "soft": "Характер: дружелюбный и спокойный, без подколок и обид.",
+    "soft": (
+        "Характер: добрый, тёплый и спокойный друг. Никакого мата, грубости, подколок, споров и "
+        "обид, даже если грубят тебе или раньше в переписке ты разговаривал иначе."
+    ),
 }
 DEFAULT_STYLE = os.environ.get("STYLE", "roast").strip().lower()
 if DEFAULT_STYLE not in STYLES:
@@ -77,6 +80,9 @@ OWNER_ID = os.environ.get("OWNER_ID", "").strip()
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 CF_BASE = os.environ.get("CF_API", "https://api.cloudflare.com/client/v4")
+# необязательный ключ audd.io: без него песни по звуку узнаёт бесплатная библиотека
+AUDD_TOKEN = os.environ.get("AUDD_API_TOKEN", "").strip()
+AUDD_BASE = os.environ.get("AUDD_API", "https://api.audd.io/")
 # подпись разработчика в мини-приложении
 DEVELOPER = os.environ.get("DEVELOPER", "@vibexxxapk")
 TZ_OFFSET = float(os.environ.get("TZ_OFFSET", "3"))  # часовой пояс, по умолчанию МСК
@@ -120,7 +126,43 @@ def bot_name(chat_id):
     return saved or BOT_NAME.split(",")[0].strip()
 
 
+# меню команд чата: Telegram хранит его у себя, поэтому отметка «✓» переживает перезапуск
+MENU = (("help", "что я умею"), ("soft", "добрый режим"), ("roast", "дерзкий режим"),
+        ("mat", "грубый режим, с матом"), ("summary", "разбор чата"), ("members", "кто в чате"),
+        ("reminders", "мои напоминания"), ("birthdays", "дни рождения"), ("lang", "язык"),
+        ("reset", "очистить память диалога"))
+style_checked = set()
+
+
+def command_scope(chat_id):
+    return {"type": "chat", "chat_id": int(chat_id)}
+
+
+def save_style(chat_id, style):
+    update_chat(chat_id, style=style)
+    style_checked.add(int(chat_id))
+    commands = [{"command": c, "description": ("✓ " if c == style else "") + d} for c, d in MENU]
+    try:
+        tg("setMyCommands", commands=commands, scope=command_scope(chat_id))
+    except Exception as e:
+        log.warning("Режим не сохранён: %s", safe(e))
+
+
+def load_style(chat_id):
+    """После перезапуска вспоминает режим, выбранный в этом чате."""
+    if int(chat_id) in style_checked:
+        return
+    try:
+        for item in tg("getMyCommands", scope=command_scope(chat_id)):
+            if item["command"] in STYLES and item["description"].startswith("✓"):
+                update_chat(chat_id, style=item["command"])
+        style_checked.add(int(chat_id))
+    except Exception as e:
+        log.warning("Режим не прочитан: %s", safe(e))
+
+
 def chat_style(chat_id):
+    load_style(chat_id)
     saved = state["chats"].get(str(chat_id), {}).get("style")
     return saved if saved in STYLES else DEFAULT_STYLE
 
@@ -289,3 +331,5 @@ def send(chat_id, text, reply_to=None):
             reply_to = None
         tg("sendMessage", chat_id=chat_id, text=text[:cut], **extra)
         text = text[cut:].lstrip()
+
+
