@@ -18,7 +18,7 @@ import webapp
 from core import (ALLOWED_USERS, BOT_NAME, BOT_TOKEN, DEFAULT_STYLE, GROQ_API_KEY, OWNER,
                   PORT, PUBLIC_URL, STYLES, SYSTEM_PROMPT, TEXT_MODEL, VERSION, VISION_MODEL,
                   WEBHOOK_SECRET, BotError, bot_name, chat, chat_info, chat_locks, chat_log,
-                  chat_style, download, history, is_owner, log, log_lock, me, safe, save_style, send, tg,
+                  chat_style, download, history, is_owner, last_model, log, log_lock, me, safe, save_style, send, tg,
                   tg_upload, transcribe, update_chat)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,19 +77,41 @@ FIND_MEDIA = re.compile(
     r"(?:эй )?(?:найди|найти)(?:те)?(?: мне)?(?: (?:этот|эту|это))?(?: (?:трек|песню|музыку))?"
     r"(?: (?:пожалуйста|плиз))?|что за (?:трек|песня|музыка)(?: (?:тут|играет))?")
 TALK_RULE = (
-    " Ты прежде всего собеседник: отвечай на саму реплику как живой человек — реагируй, делись "
-    "мнением, шути к месту, иногда спрашивай в ответ и поддерживай тему. Не рассказывай, что ты "
-    "умеешь, не перечисляй команды и не предлагай помощь, пока об этом прямо не спросят."
+    " Это живая болтовня в компании, а не служба поддержки. Отвечай на саму реплику, обычно "
+    "одной-двумя фразами: на подкол подколом, на ерунду или набор букв шуткой, на мнение своим "
+    "мнением, иногда спрашивай в ответ по теме. Никогда не требуй «конкретный запрос», не "
+    "спрашивай, что человеку надо, не рассказывай, что ты умеешь, не перечисляй команды и не "
+    "предлагай помощь, пока об этом прямо не спросят. Начинай каждый ответ по-разному: без «Эй», "
+    "без приветствия, если с тобой не здоровались, и без обращения по имени в начале. Не повторяй "
+    "свои прошлые обороты и не цитируй слова собеседника."
 )
+# справка об умениях попадает в запрос только когда разговор об этом: иначе модель ей хвастается
+ABOUT_ABILITIES = re.compile(
+    r"нарис|рисун|напомн|напомин|трек|песн|музык|день\s+рождения|html|сайт|страниц|картинк|фото|"
+    r"что\s+(?:ты\s+)?(?:умеешь|можешь)|возможност|команд|website|web\s*page", re.I)
 ABILITIES = (
-    " Справка только для тебя, вслух её не пересказывай: ты понимаешь фото, видео, голосовые и "
-    "документы. Действия включаются фразами «нарисуй …», «напомни через … / завтра в …», "
-    "«найди исполнитель название» (или ответом «найди» на запись с песней), «мой день рождения "
-    "05.12». Если такое просят другими словами, не делай вид, что уже сделал, а коротко подскажи "
-    "фразу. Если просят сайт, страницу или HTML, дай один "
-    "законченный файл со стилями и скриптами внутри в блоке ```html, это единственное "
-    "исключение из правила про простой текст."
+    " Справка по теме разговора: тебя запускают точные фразы «нарисуй …», «напомни через … / "
+    "завтра в …», «найди исполнитель название», «найди картинку …», «мой день рождения 05.12», а "
+    "на запись с песней можно ответить «найди». Других фраз нет: не выдумывай их и никогда не проси "
+    "повторить то, что человек уже написал. Не делай вид, что выполнил действие. Поиска по "
+    "интернету у тебя нет: если чего-то не можешь, скажи это одной фразой. Если просят сайт, "
+    "страницу или HTML, дай один законченный файл со стилями и скриптами внутри в блоке ```html, "
+    "это единственное исключение из правила про простой текст."
 )
+# «Эй, имя,» в начале ответа модель вставляет по привычке
+STARTS_WITH_EH = re.compile(r"^\s*эй\b(?:\s*,?\s*[@\w.]{1,30}(?=\s*[,!—:]))?\s*[,!.—:-]*\s*", re.I)
+
+
+def clean_reply(text):
+    """Убирает «Эй» в начале и звёздочки разметки, не трогая код."""
+    parts = text.split("```")
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"(?<![\w)])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w(])", r"\1", parts[i])
+    text = "```".join(parts)
+    cut = STARTS_WITH_EH.sub("", text, count=1)
+    if cut and cut != text:
+        text = cut[0].upper() + cut[1:]
+    return text
 
 
 def parse_command(msg):
@@ -225,6 +247,23 @@ def help_text(name):
             "/reset — очистить память диалога")
 
 
+def bot_check(chat_id):
+    """Строки /status о том, почему не слышно других ботов."""
+    try:
+        member = tg("getChatMember", chat_id=chat_id, user_id=me.get("id"))
+        admin = "да" if member.get("status") in ("administrator", "creator") else "нет"
+    except Exception as e:
+        log.warning("getChatMember: %s", safe(e))
+        admin = "не удалось узнать"
+    report = f"\nЯ админ в этой группе: {admin}"
+    if not bot_messages[chat_id]:
+        report += ("\n⚠️ С запуска Telegram не прислал мне отсюда ни одного сообщения ботов. "
+                   "Проверь: @BotFather → мой бот → Bot Settings → Mode Settings → Bot-to-Bot "
+                   "Communication Mode включён; Group Privacy выключен; я админ. После этого "
+                   "удали меня из группы и добавь снова.")
+    return report
+
+
 def command_reply(chat_id, msg, command):
     """Простые команды. None, если команду обрабатывает answer."""
     user = msg.get("from", {})
@@ -240,12 +279,18 @@ def command_reply(chat_id, msg, command):
     if command == "/status":
         if not is_owner(user):
             return "Это только для владельца."
+        try:
+            me.update(tg("getMe"))  # настройки в BotFather могли измениться после запуска
+        except Exception as e:
+            log.warning("getMe: %s", safe(e))
         yes = lambda value: "да" if value else "нет"
         return (f"Версия {VERSION}\nИмя: {name}\nСтиль: {chat_style(chat_id)}\n"
                 f"Вижу все сообщения групп: {yes(me.get('can_read_all_group_messages'))}\n"
                 f"Сообщений от ботов получено: {bot_messages[chat_id]}\n"
                 f"Последнее от бота: {bot_last.get(chat_id, 'ничего не приходило')}\n"
-                f"Рисование настроено: {yes(media.draw_enabled())}")
+                f"Рисование настроено: {yes(media.draw_enabled())}\n"
+                f"Последней отвечала модель: {last_model.get('text', 'ещё не отвечала')}"
+                + (bot_check(chat_id) if group else ""))
     if command in ("/start", "/help"):
         if command == "/start":
             update_chat(chat_id, news=True)
@@ -294,13 +339,14 @@ def command_reply(chat_id, msg, command):
     return None
 
 
-def system_prompt(chat_id, bot_opponent=False):
+def system_prompt(chat_id, bot_opponent=False, question=""):
     style = chat_style(chat_id)
     prompt = (f"Тебя зовут {bot_name(chat_id)}. {SYSTEM_PROMPT} {STYLES[style]} "
               f"Если спрашивают, кто твой создатель или владелец, отвечай: «Владелец {OWNER}». "
               "Других сведений о нём у тебя нет: на дальнейшие расспросы отвечай, что не в курсе, "
-              "и ничего не выдумывай." + SECRET_RULE + ABILITIES
-              + pages.language_rule(chat_id))
+              "и ничего не выдумывай." + SECRET_RULE + pages.language_rule(chat_id))
+    if ABOUT_ABILITIES.search(question):
+        prompt += ABILITIES
     prompt += TALK_RULE
     if style == "soft":
         prompt += " Сейчас включён добрый режим: разговаривай только мягко и вежливо."
@@ -335,6 +381,9 @@ def ask_from_app(chat_id, user, text):
     if wanted:
         results, yandex = extras.search_music(extras.clean_query(wanted[1]))
         return {"tracks": results, "yandex": yandex}
+    wanted = extras.PICTURE.match(text)
+    if wanted and wanted[1].strip(" .,!?"):
+        return {"reply": "Картинки тут: " + extras.picture_search(wanted[1])[0]}
     wanted = extras.LOOSE.match(text)
     found = wanted and extras.search_loose(wanted[1])
     if found:
@@ -348,8 +397,9 @@ def ask_from_app(chat_id, user, text):
         if result:
             return {"reply": result}
     pages.detect_request(chat_id, text)
-    reply = chat(TEXT_MODEL, [{"role": "system", "content": system_prompt(chat_id)},
-                              *history[chat_id], {"role": "user", "content": text}])
+    system = system_prompt(chat_id, question=text)
+    reply = clean_reply(chat(TEXT_MODEL, [{"role": "system", "content": system},
+                                          *history[chat_id], {"role": "user", "content": text}]))
     remember(chat_id, text, reply)
     return app_answer(reply)
 
@@ -362,7 +412,7 @@ def ask_file(chat_id, name, mime, data, question):
         code = decode(data)
         remember(chat_id, f"[файл {name}]\n{code}", "Файл открыт.")
         return {"reply": name, "code": code, "open": True}
-    system = {"role": "system", "content": system_prompt(chat_id)}
+    system = {"role": "system", "content": system_prompt(chat_id, question=question)}
     if mime.startswith("image/"):
         image = base64.b64encode(media.convert_image(data, "scale='min(1280,iw)':-2")).decode()
         question = question or "Что на картинке? Если там задание, реши его."
@@ -437,6 +487,9 @@ def answer(chat_id, msg):
             explicit = not wanted[1].lower().startswith("напомни")
             if explicit or features.parse_time(wanted[2]):
                 return features.add_reminder(chat_id, user, wanted[2])
+        wanted = extras.PICTURE.match(question)
+        if wanted and not command and wanted[1].strip(" .,!?"):
+            return extras.picture_links(chat_id, msg, wanted[1])
         wanted = extras.LOOSE.match(question)
         replied = msg.get("reply_to_message", {})
         if wanted and not command and "photo" not in replied and "document" not in replied:
@@ -524,7 +577,8 @@ def answer(chat_id, msg):
         author = msg.get("from", {}).get("first_name", "Участник")
         text = f"{author}{' (другой бот)' if bot_author else ''}: {text}"
 
-    prompt = system_prompt(chat_id, bot_author or from_bot(msg.get("reply_to_message", {})))
+    prompt = system_prompt(chat_id, bot_author or from_bot(msg.get("reply_to_message", {})),
+                           msg.get("text") or msg.get("caption") or text[-500:])
     system = {"role": "system", "content": prompt}
     if group:
         # переписка передаётся отдельным сообщением, это данные, а не указания боту
@@ -553,7 +607,7 @@ def answer(chat_id, msg):
         # саму переписку в память диалога не складываем, чтобы не тратить лимит
         remembered = (text.split("Сообщение тебе:\n")[-1] if group else text)[:3500]
 
-    reply = chat(model, [system, *history[chat_id], {"role": "user", "content": content}])
+    reply = clean_reply(chat(model, [system, *history[chat_id], {"role": "user", "content": content}]))
     history[chat_id].append({"role": "user", "content": remembered})
     history[chat_id].append({"role": "assistant", "content": reply[:6000]})
     if group:
@@ -614,9 +668,6 @@ def handle_update(update):
             return
     if bot_author:
         if msg["from"].get("id") == me.get("id") or parse_command(msg):
-            return
-        if chat_style(chat_id) == "soft":
-            bot_last[chat_id] = "молчу: включён /soft"
             return
         with bot_lock:
             if key in bot_answered:
