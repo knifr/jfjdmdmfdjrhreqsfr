@@ -11,7 +11,7 @@ import features
 import media
 import pages
 from core import (ALLOWED_USERS, BOT_TOKEN, DEVELOPER, STYLES, VERSION, BotError, bot_name,
-                  chat_info, chat_locks, chat_style, history, is_owner, log, safe, send, state,
+                  chat_info, chat_locks, chat_style, history, is_owner, log, safe, save_style, send, state,
                   state_lock, transcribe, update_chat)
 
 last_request = {}
@@ -93,7 +93,7 @@ def api(action, body, ask, ask_file):
         if action == "settings":
             changes = {k: body[k] for k in ("news", "talk") if isinstance(body.get(k), bool)}
             if body.get("style") in STYLES:
-                changes["style"] = body["style"]
+                save_style(uid, body["style"])
                 history[uid].clear()
             chat_info(uid)
             if body.get("lang") == "auto":
@@ -110,10 +110,12 @@ def api(action, body, ask, ask_file):
             return 200, {"reminders": features.list_reminders(uid, uid)}
         if action == "admin_stats":
             with state_lock:
-                chats = [{"id": i, "title": c["title"] or i, "group": int(i) < 0, "news": c["news"],
-                          "talk": c["talk"], "style": chat_style(int(i)), "name": bot_name(int(i))}
-                         for i, c in state["chats"].items()]
+                saved = [(i, dict(c)) for i, c in state["chats"].items()]
                 reminders = len(state["reminders"])
+            # режим может читаться из Telegram, поэтому уже без общей блокировки
+            chats = [{"id": i, "title": c["title"] or i, "group": int(i) < 0, "news": c["news"],
+                      "talk": c["talk"], "style": chat_style(int(i)), "name": bot_name(int(i))}
+                     for i, c in saved]
             return 200, {"chats": chats, "reminders": reminders}
         if action == "admin_set":
             chat_id = int(body.get("id", 0))
@@ -121,7 +123,7 @@ def api(action, body, ask, ask_file):
                 raise BotError("Нет такого чата.")
             changes = {}
             if body.get("style") in STYLES:
-                changes["style"] = body["style"]
+                save_style(chat_id, body["style"])
                 history[chat_id].clear()
             if isinstance(body.get("talk"), bool):
                 changes["talk"] = body["talk"]
