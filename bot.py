@@ -33,7 +33,7 @@ MOODS = (
 MOOD_CHANCE = 0.4
 # защита от бесконечной перепалки ботов
 BOT_STREAK_LIMIT = int(os.environ.get("BOT_STREAK_LIMIT", "12"))  # подряд без участия людей
-BOT_INTERVAL = float(os.environ.get("BOT_INTERVAL", "300"))  # боту отвечает не чаще, секунд
+BOT_INTERVAL = float(os.environ.get("BOT_INTERVAL", "0"))  # боту отвечает не чаще, секунд
 BOT_PAUSE = float(os.environ.get("BOT_PAUSE", "5"))
 bot_waiting = {}  # chat_id -> сообщение бота, на которое ответит, когда придёт время
 bot_lock = threading.Lock()
