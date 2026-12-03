@@ -1,17 +1,27 @@
 """Память чатов, импорт истории, напоминания и рассылка."""
+import html
 import json
+import os
+import random
 import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 import extras
-from core import (BOTS, STYLES, TEXT_MODEL, TZ_OFFSET, BotError, bot_name, chat, chat_log, chat_style,
-                  known_bots, log, log_lock, me, members, safe, send, state, state_lock, tg, update_chat)
+import monitor
+from core import (BOTS, STYLES, TEXT_MODEL, TZ_OFFSET, BotError, activity, bot_name, bot_replied,
+                  bot_streak, bot_targets, chat, chat_log, chat_style, clean_reply, known_bots, log,
+                  log_lock, me, members, no_ping, safe, send, state, state_lock, tg, update_chat)
 
 TZ = timezone(timedelta(hours=TZ_OFFSET))
-TALK_HOURS = 3
+BORED_MINUTES = float(os.environ.get("BORED_MINUTES", "60"))  # столько тишины — и скучно
+TALK_FROM, TALK_TO = (int(x) for x in os.environ.get("TALK_WINDOW", "10-23").split("-"))
+RUDE = re.compile(r"(?<!\w)(?:(?:на|по|а|о)?ху[йяеё]\w*|хули(?!\w)|пизд\w*|(?:за|вы|у|про|долбо|отъ)?"
+                  r"[её]б(?:а|у|ё|и|л|н)\w*|бля\w*|сук[аиу](?!\w)|муда[кч]\w*|пид[оа]р\w*|дебил\w*|"
+                  r"идиот\w*|лох(?:и|а|у)?(?!\w)|чмо\w*|гандон\w*)", re.I)
 broadcast_lock = threading.Lock()
+pinged = {}  # (чат, участник) -> когда отмечал сам
 
 
 def note_bots(chat_id, msg):
@@ -20,6 +30,12 @@ def note_bots(chat_id, msg):
     for item in (msg, msg.get("reply_to_message") or {}):
         if "sender_chat" not in item:  # так приходят анонимные админы и каналы
             found += [item.get("from"), item.get("via_bot")]
+    author = msg.get("from") or {}
+    if author.get("is_bot") and author.get("id") != me.get("id") and "sender_chat" not in msg:
+        with log_lock:
+            bot_targets[chat_id][author.get("id")] = {
+                "name": author.get("first_name", "бот"), "username": author.get("username"),
+                "message_id": msg.get("message_id"), "time": time.time()}
     found += msg.get("new_chat_members", [])
     with log_lock:
         for user in found:
@@ -59,10 +75,21 @@ def record(chat_id, msg):
         if user.get("id") and user.get("id") != me.get("id") and "sender_chat" not in msg:
             entry = members[chat_id].setdefault(user["id"], [name, 0])
             entry[0], entry[1] = name, entry[1] + 1
+        if user.get("id") and user.get("id") != me.get("id") and "sender_chat" not in msg:
+            person = activity[chat_id].setdefault(user["id"], {"count": 0, "rude": 0})
+            person.update(name=name, first=user.get("first_name") or name,
+                          bot=bool(user.get("is_bot")), last=time.time())
+            person["count"] += 1
+            person["rude"] += len(RUDE.findall(msg.get("text") or msg.get("caption") or ""))
         for new in msg.get("new_chat_members", []):
+            activity[chat_id].setdefault(new["id"], {
+                "count": 0, "rude": 0, "name": new.get("first_name", "Участник"),
+                "first": new.get("first_name", "Участник"), "bot": bool(new.get("is_bot")),
+                "last": None})
             members[chat_id].setdefault(new["id"], [new.get("first_name", "Участник"), 0])
         if "left_chat_member" in msg:
             members[chat_id].pop(msg["left_chat_member"]["id"], None)
+            activity[chat_id].pop(msg["left_chat_member"]["id"], None)
         if text:
             chat_log[chat_id].append(f"{name}: {text[:500]}")
 
@@ -93,6 +120,26 @@ def members_info(chat_id):
     seen = ", ".join(f"{n} (сообщений: {c})" for n, c in people) or "пока никого"
     return (f"Всего участников: {total}. Админы: {', '.join(admins) or 'неизвестно'}. "
             f"Кого я видел с момента запуска: {seen}.")
+
+
+def ago(seconds):
+    if seconds < 3600:
+        return f"{int(seconds // 60)} мин"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} ч"
+    return f"{int(seconds // 86400)} дн"
+
+
+def activity_info(chat_id):
+    """Кто сколько молчит, пишет и ругается: только то, что бот видел сам."""
+    now = time.time()
+    with log_lock:
+        people = sorted(activity[chat_id].values(), key=lambda p: p["last"] or 0)
+        lines = []
+        for p in people[:30]:
+            silence = f"молчит {ago(now - p['last'])}" if p["last"] else "ещё ничего не писал"
+            lines.append(f"{p['name']}: {silence}, сообщений {p['count']}, грубых слов {p['rude']}")
+    return "; ".join(lines) or "пока никого не видел"
 
 
 def search_log(chat_id, question, limit=2000):
@@ -235,7 +282,8 @@ def fire_reminders():
         late = " (с опозданием, я спал)" if now - r["at"] > 300 else ""
         prefix = f"{r['who']}, " if r["chat"] < 0 else ""
         try:
-            send(r["chat"], f"⏰ {prefix}напоминаю{late}: {r['text']}")
+            with monitor.doing(kind="напоминание"):
+                send(r["chat"], f"⏰ {prefix}напоминаю{late}: {r['text']}")
         except Exception as e:
             log.warning("Напоминание не отправлено: %s", safe(e))
             permanent = "chat not found" in str(e) or "Forbidden" in str(e)
@@ -246,24 +294,67 @@ def fire_reminders():
                 state["reminders"].remove(r)
 
 
-def start_talking():
-    """Пишет первым в чаты, где это включено и давно тихо."""
+def pick_target(chat_id):
+    """Кого дёрнуть от скуки: ("bot", данные), ("user", id, данные) или None."""
     now = time.time()
-    if not 10 <= datetime.now(TZ).hour < 23:
+    with log_lock:
+        bots = list(bot_targets[chat_id].values())
+        people = [(uid, p) for uid, p in activity[chat_id].items()
+                  if not p["bot"] and (chat_id, uid) not in no_ping
+                  and now - pinged.get((chat_id, uid), 0) > 86400  # одного не чаще раза в сутки
+                  and now - (p["last"] or 0) >= BORED_MINUTES * 60]
+    kinds = [k for k, items in (("bot", bots), ("user", people)) if items]
+    if not kinds:
+        return None
+    if random.choice(kinds) == "bot":
+        return ("bot", random.choice(bots))
+    return ("user", *random.choice(people))
+
+
+def start_talking():
+    """Скучно в чате, где включено /talk: пишет первым и кого-нибудь отмечает."""
+    now = time.time()
+    if not TALK_FROM <= datetime.now(TZ).hour < TALK_TO:
         return
     with state_lock:
-        quiet = [int(i) for i, c in state["chats"].items()
-                 if c["talk"] and not c["nudged"] and now - c["last"] > TALK_HOURS * 3600]
-    for chat_id in quiet:
+        quiet = [(int(i), now - c["last"]) for i, c in state["chats"].items()
+                 if c["talk"] and not c["nudged"] and now - c["last"] > BORED_MINUTES * 60]
+    for chat_id, silence in quiet:
         update_chat(chat_id, nudged=True)  # не больше одного раза за период тишины
         try:
+            target = pick_target(chat_id) if chat_id < 0 else None
+            task = "вопрос, шутку или подкол"
+            if target:
+                person = target[-1]
+                who = f"боту по имени {person['name']}" if target[0] == "bot" else (
+                    f"участнику {person['first']}, который давно молчит")
+                task = (f"обращение к {who}: позови поболтать или подколи за молчание. Имя не пиши, "
+                        "оно добавится в начало само")
             recent = transcript(chat_id, 1000)[0] if chat_id < 0 else ""
-            text = chat(TEXT_MODEL, [
+            text = clean_reply(chat(TEXT_MODEL, [
                 {"role": "system",
                  "content": f"Тебя зовут {bot_name(chat_id)}. {STYLES[chat_style(chat_id)]}"},
-                {"role": "user", "content": "В чате давно тихо. Напиши первым одно короткое живое "
-                 f"сообщение: вопрос, шутку или подкол. Недавняя переписка для справки:\n{recent}"}])
-            send(chat_id, text)
+                {"role": "user", "content": f"В чате тихо уже {ago(silence)}, тебе скучно. Напиши "
+                 f"первым одно короткое живое сообщение: {task}. Не начинай с «Эй». Недавняя "
+                 f"переписка для справки:\n{recent}"}]))
+            if not target:
+                send(chat_id, text)  # в журнале это «сам написал»
+            elif target[0] == "bot":
+                person = target[1]
+                call = f"@{person['username']}" if person["username"] else person["name"]
+                extra = {}
+                if person["message_id"]:  # ответ на его сообщение бот увидит надёжнее
+                    extra["reply_parameters"] = {"message_id": person["message_id"],
+                                                 "allow_sending_without_reply": True}
+                tg("sendMessage", chat_id=chat_id, text=f"{call}, {text}"[:4000], **extra)
+                bot_streak[chat_id] = 0
+                bot_replied[chat_id] = time.time()
+            else:
+                uid, person = target[1], target[2]
+                pinged[(chat_id, uid)] = time.time()
+                tg("sendMessage", chat_id=chat_id, parse_mode="HTML",
+                   text=f'<a href="tg://user?id={uid}">{html.escape(person["first"])}</a>, '
+                        f'{html.escape(text[:2000])}')
         except Exception as e:
             log.warning("Не смог написать первым: %s", safe(e))
 
@@ -290,10 +381,10 @@ def broadcast(text):
         broadcast_lock.release()
 
 
-def scheduler(pause):
+def scheduler(pause, extra=()):
     while True:
         time.sleep(pause)
-        for job in (fire_reminders, start_talking, extras.announce_birthdays):
+        for job in (fire_reminders, start_talking, extras.announce_birthdays, *extra):
             try:
                 job()
             except Exception as e:
