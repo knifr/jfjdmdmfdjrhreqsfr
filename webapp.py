@@ -9,9 +9,10 @@ from urllib.parse import parse_qsl
 
 import features
 import media
+import monitor
 import pages
 from core import (ALLOWED_USERS, BOT_TOKEN, DEVELOPER, STYLES, VERSION, BotError, bot_name,
-                  chat_info, chat_locks, chat_style, history, is_owner, log, safe, save_style, send, state,
+                  chat_info, chat_locks, chat_style, history, is_owner, log, safe, save_style, send, set_talk, state,
                   state_lock, transcribe, update_chat)
 
 last_request = {}
@@ -91,7 +92,9 @@ def api(action, body, ask, ask_file):
             history[uid].clear()
             return 200, {"ok": True}
         if action == "settings":
-            changes = {k: body[k] for k in ("news", "talk") if isinstance(body.get(k), bool)}
+            changes = {k: body[k] for k in ("news",) if isinstance(body.get(k), bool)}
+            if isinstance(body.get("talk"), bool):
+                set_talk(uid, body["talk"])
             if body.get("style") in STYLES:
                 save_style(uid, body["style"])
                 history[uid].clear()
@@ -126,9 +129,11 @@ def api(action, body, ask, ask_file):
                 save_style(chat_id, body["style"])
                 history[chat_id].clear()
             if isinstance(body.get("talk"), bool):
-                changes["talk"] = body["talk"]
+                set_talk(chat_id, body["talk"])
             update_chat(chat_id, **changes)
             return 200, {"ok": True}
+        if action == "admin_panel":
+            return 200, {"url": monitor.link()}
         if action == "admin_broadcast":
             if not text:
                 raise BotError("Пустая новость.")
