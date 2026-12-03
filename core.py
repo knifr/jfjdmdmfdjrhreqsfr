@@ -11,7 +11,7 @@ import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
-VERSION = 16
+VERSION = 19
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -44,8 +44,8 @@ SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT") or (
 STYLES = {
     "roast": (
         "Характер: дерзкий и язвительный друг. Жёстко, но остроумно подкалывай собеседника, спорь, "
-        "можешь возмущаться, злиться и обижаться на грубость: дуйся пару сообщений, пока не "
-        "извинятся или не сменят тему. На настоящие вопросы отвечай по существу и сразу. "
+        "можешь возмущаться, злиться и обижаться на грубость: ворчи одной фразой, но всё равно отвечай по существу. "
+        " На настоящие вопросы отвечай по существу и сразу. "
         "Границы: без мата и травли; не шути про национальность, расу, религию, пол, ориентацию, "
         "внешность, болезни и родных. Если человеку неприятно, он просит перестать или пишет о "
         "серьёзной проблеме, сразу отбрось подколки и обиды и ответь по-доброму."
@@ -80,6 +80,10 @@ OWNER_ID = os.environ.get("OWNER_ID", "").strip()
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 CF_BASE = os.environ.get("CF_API", "https://api.cloudflare.com/client/v4")
+# запасной ИИ на тех же ключах Cloudflare: отвечает, когда у основного кончился лимит
+CF_TEXT_MODELS = [m.strip() for m in os.environ.get(
+    "CF_TEXT_MODELS", "@cf/openai/gpt-oss-120b").split(",") if m.strip()]
+sent_hooks = []  # кому сообщать об отправленных сообщениях (журнал наблюдения)
 # необязательный ключ audd.io: без него песни по звуку узнаёт бесплатная библиотека
 AUDD_TOKEN = os.environ.get("AUDD_API_TOKEN", "").strip()
 AUDD_BASE = os.environ.get("AUDD_API", "https://api.audd.io/")
@@ -97,6 +101,11 @@ state_lock = threading.RLock()
 chat_log = collections.defaultdict(lambda: collections.deque(maxlen=3000))
 members = collections.defaultdict(dict)  # chat_id -> {user_id: [имя, число сообщений]}
 known_bots = collections.defaultdict(dict)  # chat_id -> {id бота: «имя (@username)»}
+activity = collections.defaultdict(dict)  # chat_id -> {user_id: кто это и когда писал}
+bot_targets = collections.defaultdict(dict)  # chat_id -> {id бота: его последнее сообщение}
+bot_streak = collections.Counter()  # ответов ботам подряд без участия людей
+bot_replied = {}  # chat_id -> когда в последний раз отвечал боту
+no_ping = set()  # (chat_id, user_id): просили не отмечать
 log_lock = threading.Lock()
 
 
@@ -130,7 +139,7 @@ def bot_name(chat_id):
 MENU = (("help", "что я умею"), ("soft", "добрый режим"), ("roast", "дерзкий режим"),
         ("mat", "грубый режим, с матом"), ("summary", "разбор чата"), ("members", "кто в чате"),
         ("reminders", "мои напоминания"), ("birthdays", "дни рождения"), ("lang", "язык"),
-        ("reset", "очистить память диалога"))
+        ("reset", "очистить память диалога"), ("talk", "писать первым, когда скучно"))
 style_checked = set()
 
 
@@ -138,24 +147,39 @@ def command_scope(chat_id):
     return {"type": "chat", "chat_id": int(chat_id)}
 
 
-def save_style(chat_id, style):
-    update_chat(chat_id, style=style)
-    style_checked.add(int(chat_id))
-    commands = [{"command": c, "description": ("✓ " if c == style else "") + d} for c, d in MENU]
+def save_menu(chat_id):
+    info = chat_info(chat_id)
+    marked = {info["style"]} | ({"talk"} if info["talk"] else set())
+    commands = [{"command": c, "description": ("✓ " if c in marked else "") + d} for c, d in MENU]
     try:
         tg("setMyCommands", commands=commands, scope=command_scope(chat_id))
     except Exception as e:
         log.warning("Режим не сохранён: %s", safe(e))
 
 
+def save_style(chat_id, style):
+    load_style(chat_id)  # чтобы не затереть другую отметку
+    update_chat(chat_id, style=style)
+    save_menu(chat_id)
+
+
+def set_talk(chat_id, on):
+    load_style(chat_id)
+    update_chat(chat_id, talk=on)
+    save_menu(chat_id)
+
+
 def load_style(chat_id):
-    """После перезапуска вспоминает режим, выбранный в этом чате."""
+    """После перезапуска вспоминает, что было выбрано в этом чате."""
     if int(chat_id) in style_checked:
         return
     try:
         for item in tg("getMyCommands", scope=command_scope(chat_id)):
-            if item["command"] in STYLES and item["description"].startswith("✓"):
-                update_chat(chat_id, style=item["command"])
+            if item["description"].startswith("✓"):
+                if item["command"] in STYLES:
+                    update_chat(chat_id, style=item["command"])
+                elif item["command"] == "talk":
+                    update_chat(chat_id, talk=True)
         style_checked.add(int(chat_id))
     except Exception as e:
         log.warning("Режим не прочитан: %s", safe(e))
@@ -179,6 +203,8 @@ def tg(method, **params):
     data = r.json()
     if not data.get("ok"):
         raise RuntimeError(f"Telegram {method}: {data.get('description')}")
+    for hook in sent_hooks:
+        hook(method, params)
     return data["result"]
 
 
@@ -187,6 +213,8 @@ def tg_upload(method, data, files):
     result = r.json()
     if not result.get("ok"):
         raise RuntimeError(f"Telegram {method}: {result.get('description')}")
+    for hook in sent_hooks:
+        hook(method, data)
     return result["result"]
 
 
@@ -236,6 +264,39 @@ def ai_post(path, **kwargs):
     return r.json()
 
 
+def backup_enabled():
+    return bool(CF_ACCOUNT_ID and CF_API_TOKEN and CF_TEXT_MODELS)
+
+
+def cf_post(model, messages):
+    """Ответ запасного ИИ (Cloudflare Workers AI)."""
+    body = {"model": model, "messages": messages, "max_tokens": 1500}
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"
+
+    def request():
+        return requests.post(f"{CF_BASE}/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions",
+                             headers={"Authorization": f"Bearer {CF_API_TOKEN}"}, json=body,
+                             timeout=120)
+    try:
+        r = request()
+        if r.status_code == 400 and body.pop("reasoning_effort", None):
+            r = request()
+        if r.status_code == 429:  # дневной запас: обнуляется в полночь по UTC
+            log.warning("У запасного ИИ кончился дневной лимит")
+            raise RateLimited(86400 - time.time() % 86400)
+        if not r.ok:
+            log.error("Запасной ИИ: %s %s", r.status_code, r.text[:300])
+            raise ModelGone("Сейчас не могу ответить.")
+        data = r.json()
+        if not (data["choices"][0]["message"].get("content") or "").strip():
+            raise ValueError("пустой ответ")
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        log.warning("Запасной ИИ не ответил: %s", safe(e))
+        raise ModelGone("Сейчас не могу ответить.")
+    return data
+
+
 def with_limits(models, call):
     """Пробует модели по очереди (лимиты у каждой свои); если заняты все, недолго ждёт."""
     waited = 0
@@ -253,7 +314,7 @@ def with_limits(models, call):
             raise gone
         wait = max(min(waits), 1)
         if waited + wait > MAX_WAIT:
-            raise BotError(limit_message(wait))
+            raise RateLimited(wait)
         time.sleep(wait)
         waited += wait
 
@@ -290,8 +351,14 @@ def chat(model, messages):
     models = [model]
     if model == TEXT_MODEL:
         models += [m for m in FALLBACK_MODELS if m != model]
+        if backup_enabled():
+            models += CF_TEXT_MODELS
 
     def call(name):
+        if name.startswith("@cf/"):
+            result = cf_post(name, messages)
+            last_model["text"] = name
+            return result
         body = {"model": name, "messages": messages}
         # короткие рассуждения тратят меньше лимита
         if name.startswith("openai/gpt-oss"):
@@ -302,10 +369,14 @@ def chat(model, messages):
         last_model["text"] = name
         return result
 
-    data = with_limits(models, call)
-    text = data["choices"][0]["message"].get("content") or ""
-    # некоторые модели присылают рассуждения в тегах <think>
-    text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
+    text = ""
+    for _ in range(2):  # пустой ответ бывает случайным: пробуем ещё раз
+        data = with_limits(models, call)
+        text = (data["choices"][0]["message"].get("content") or "")
+        # некоторые модели присылают рассуждения в тегах <think>
+        text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
+        if text:
+            break
     if not text:
         raise BotError("Пустой ответ от ИИ. Попробуйте переформулировать.")
     return text
@@ -319,6 +390,22 @@ def transcribe(audio):
     text = data.get("text", "").strip()
     if not text:
         raise BotError("Не удалось разобрать речь.")
+    return text
+
+
+# «Эй, имя,» в начале ответа модель вставляет по привычке
+STARTS_WITH_EH = re.compile(r"^\s*эй\b(?:\s*,?\s*[@\w.]{1,30}(?=\s*[,!—:]))?\s*[,!.—:-]*\s*", re.I)
+
+
+def clean_reply(text):
+    """Убирает «Эй» в начале и звёздочки разметки, не трогая код."""
+    parts = text.split("```")
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"(?<![\w)])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w(])", r"\1", parts[i])
+    text = "```".join(parts)
+    cut = STARTS_WITH_EH.sub("", text, count=1)
+    if cut and cut != text:
+        text = cut[0].upper() + cut[1:]
     return text
 
 
