@@ -63,6 +63,36 @@ aside nav button{display:flex;align-items:center;gap:16px;width:100%;padding:12p
 aside nav button.active{background:#242424}
 .dev{margin-top:auto;border-top:1px solid #262626;padding:14px 12px 4px;display:flex;gap:12px;align-items:center}
 .dev .logo{width:34px;height:34px}
+/* анимации */
+button{transition:transform .12s ease,background-color .25s,color .25s,border-color .25s,opacity .2s}
+button:active:not(:disabled){transform:scale(.94)}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}}
+@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.96)}}
+@keyframes breathe{50%{transform:scale(1.06);box-shadow:0 0 34px #ffffff26}}
+@keyframes bounce{0%,60%,100%{opacity:.35;transform:none}30%{opacity:1;transform:translateY(-6px)}}
+@keyframes ping{50%{box-shadow:0 0 0 9px #e5484d00}0%,100%{box-shadow:0 0 0 0 #e5484d99}}
+@keyframes zoom{from{opacity:0;transform:scale(.4) rotate(-25deg)}}
+.page.active{animation:rise .32s cubic-bezier(.2,.8,.2,1)}
+.msg{animation:pop .3s cubic-bezier(.2,.9,.3,1.25) both;transform-origin:left bottom}
+.msg.mine{transform-origin:right bottom}
+#welcome .logo{animation:zoom .6s cubic-bezier(.2,.9,.3,1.3) both,breathe 4s ease-in-out .6s infinite}
+#welcome h2{animation:rise .5s ease .15s both}
+#cards button{animation:rise .4s ease both}
+#cards button:nth-child(2){animation-delay:.07s}#cards button:nth-child(3){animation-delay:.14s}#cards button:nth-child(4){animation-delay:.21s}
+.card{animation:rise .35s ease both}
+.card:nth-child(2){animation-delay:.05s}.card:nth-child(3){animation-delay:.1s}.card:nth-child(4){animation-delay:.15s}.card:nth-child(5){animation-delay:.2s}.card:nth-child(n+6){animation-delay:.25s}
+.typing{display:flex;gap:6px;align-self:flex-start;padding:12px 4px;animation:pop .25s both}
+.typing i{width:8px;height:8px;border-radius:50%;background:#ddd;animation:bounce 1.2s infinite}
+.typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
+#action.rec{animation:ping 1.3s infinite}
+#actionIcon{transition:opacity .2s}
+.bar{transition:box-shadow .25s}.bar:focus-within{box-shadow:0 0 0 1px #4a4a4a}
+#viewer:not([hidden]){animation:rise .3s ease}
+aside{transition:transform .34s cubic-bezier(.2,.85,.2,1),visibility .34s}
+aside nav button{opacity:0;transform:translateX(-18px);transition:opacity .25s,transform .3s,background-color .2s}
+body.menu aside nav button{opacity:1;transform:none}
+body.menu aside nav button:nth-child(2){transition-delay:.04s}body.menu aside nav button:nth-child(3){transition-delay:.08s}body.menu aside nav button:nth-child(4){transition-delay:.12s}body.menu aside nav button:nth-child(5){transition-delay:.16s}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -108,6 +138,7 @@ aside nav button.active{background:#242424}
 <div id="sign"></div>
 </div>
 <div class="page" id="admin">
+<div class="card"><div>Наблюдение<small>Что бот делает прямо сейчас</small></div><button class="pill" id="panel">Открыть</button></div>
 <div class="card"><textarea class="field" id="newsText" rows="5" maxlength="3500" placeholder="Текст новости"></textarea><button class="pill" id="newsSend">Разослать</button></div>
 <small id="stats"></small>
 <div id="chats"></div>
@@ -226,10 +257,15 @@ async function submit(action, data, shown) {
   if (busy) return false;
   busy = true; $("action").disabled = $("attach").disabled = true;
   let ok = false;
+  const first = !$("messages").children.length, mine = make("div", shown, "msg mine"), dots = make("div", "", "typing");
+  dots.setAttribute("aria-label", "Cloup печатает");
+  dots.append(make("i"), make("i"), make("i"));
+  started(true); bubble(mine); bubble(dots);
   await run(null, async () => {
     const result = await api(action, data);
-    started(true); bubble(make("div", shown, "msg mine")); answer(result); ok = true;
+    dots.remove(); answer(result); ok = true;
   });
+  if (!ok) { dots.remove(); mine.remove(); if (first) started(false); }
   busy = false; $("action").disabled = $("attach").disabled = false;
   return ok;
 }
@@ -323,6 +359,7 @@ async function loadAdmin() {
     card.append(talk); return card;
   }));
 }
+$("panel").onclick = () => run($("panel"), async () => { open((await api("admin_panel")).url); return "Открываю в браузере"; });
 $("newsSend").onclick = () => {
   const text = $("newsText").value.trim();
   if (!text) return say("Напиши текст новости.");
@@ -335,6 +372,7 @@ run(null, async () => {
   $("sign").textContent = "Cloup " + profile.version + " · разработчик " + profile.developer;
   $("adminTab").hidden = !profile.owner;
   drawSettings(); showReminders(profile.reminders);
+  if (profile.owner && new URLSearchParams(location.search).get("page") === "admin") setTimeout(() => show("admin"));
 });
 </script>
 </body>
