@@ -2,6 +2,7 @@
 import base64
 import collections
 import hmac
+import html
 import json
 import os
 import random
@@ -13,27 +14,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import extras
 import features
 import media
+import monitor
 import pages
 import webapp
 from core import (ALLOWED_USERS, BOT_NAME, BOT_TOKEN, DEFAULT_STYLE, GROQ_API_KEY, OWNER,
                   PORT, PUBLIC_URL, STYLES, SYSTEM_PROMPT, TEXT_MODEL, VERSION, VISION_MODEL,
-                  WEBHOOK_SECRET, BotError, bot_name, chat, chat_info, chat_locks, chat_log,
-                  chat_style, download, history, is_owner, last_model, log, log_lock, me, safe, save_style, send, tg,
-                  tg_upload, transcribe, update_chat)
+                  WEBHOOK_SECRET, BotError, RateLimited, backup_enabled, bot_name, bot_replied, bot_streak, chat,
+                  chat_info, chat_locks, chat_log, chat_style, clean_reply, download, history,
+                  is_owner, last_model, load_style, log, log_lock, me, no_ping, safe, save_style,
+                  send, set_talk, tg, tg_upload, transcribe, update_chat)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOODS = (
-    "Сейчас ты не в духе: поворчи и позлись.",
-    "Сейчас ты слегка обижен: подуйся и дай это понять.",
+    "Сейчас ты не в духе: поворчи и позлись, но ответь по делу.",
+    "Сейчас ты слегка обижен: ворчливо упрекни одной фразой, но всё равно ответь на вопрос.",
     "Сейчас ты в азарте: найди, с чем поспорить.",
 )
 MOOD_CHANCE = 0.4
 # защита от бесконечной перепалки ботов
-BOT_STREAK_LIMIT = int(os.environ.get("BOT_STREAK_LIMIT", "5"))  # подряд без участия людей
-BOT_HOUR_LIMIT = 20
+BOT_STREAK_LIMIT = int(os.environ.get("BOT_STREAK_LIMIT", "12"))  # подряд без участия людей
+BOT_INTERVAL = float(os.environ.get("BOT_INTERVAL", "300"))  # боту отвечает не чаще, секунд
 BOT_PAUSE = float(os.environ.get("BOT_PAUSE", "5"))
-bot_streak = collections.Counter()
-bot_times = collections.defaultdict(collections.deque)
+bot_waiting = {}  # chat_id -> сообщение бота, на которое ответит, когда придёт время
 bot_lock = threading.Lock()
 RENAME = re.compile(
     r"(?:теперь\s+тебя\s+зовут|тебя\s+теперь\s+зовут)[\s:—-]+"
@@ -44,12 +46,25 @@ bot_messages = collections.Counter()  # сколько сообщений от �
 bot_last = {}  # что случилось с последним сообщением бота: видно в /status
 bot_versions = collections.OrderedDict()  # (чат, сообщение) -> свежая версия
 bot_answered = collections.deque(maxlen=500)
+bot_pending = set()  # сообщения ботов, на которые ответ сейчас готовится
+bot_notice = {}  # чат -> когда в последний раз объяснял, почему замолчал
 OWNER_QUESTION = re.compile(
     r"(?:кто\s+(?:тебя\s+(?:создал|сделал)|(?:(?:тво[йи]|у\s+тебя)\s+)?(?:владелец|создатель|хозяин)"
     r"(?:\s+(?:бота|тебя|клопа))?)|(?:твой|твоего)\s+(?:владелец|создатель|хозяин))\s*[?!.)]*$", re.I)
 SUMMARY_QUESTION = re.compile(
     r"(?:анализ|проанализ|перескаж|итог|сводк).*(?:чат|перепис|бесед)|что\s+(?:тут\s+|здесь\s+)?обсужда"
     r"|о\s+ч[её]м\s+(?:тут\s+|здесь\s+)?(?:говорили|речь|базар|общались)", re.I | re.S)
+ACTIVITY_QUESTION = re.compile(
+    r"кто\s+(?:\S+\s+){0,3}?(?:молчит|не\s+пишет|затих|пропал|офиг|офи[гж]е|охуе|охре|обнагл|"
+    r"нагле|борзе|оборзе|спамит|флудит|матерится|ругается|больше\s+всех|активн)", re.I)
+ABOUT_QUESTION = re.compile(
+    r"(?:(?:а|ну|так|и) )?(?:(?:расскажи|скажи|скинь|покажи|напиши)(?: мне)? )?"
+    r"(?:что (?:(?:ты|он|вообще|еще|теперь|щас|сейчас|у нас) )*(?:умеешь|можешь делать)"
+    r"(?: (?:делать|вообще|в общем|теперь|щас|сейчас))*|(?:твои|свои) (?:команды|функции|возможности)"
+    r"|список команд|команды|помощь)")
+ADMIN_QUESTION = re.compile(r"админк|админ[\s-]*панел", re.I)
+PING_OFF = re.compile(r"не\s+(?:отмечай|тегай|пингуй)\s+меня", re.I)
+PING_ON = re.compile(r"(?:можно|снова)\s+(?:отмечать|тегать|пинговать|отмечай|тегай)\s+меня", re.I)
 MEMBERS_QUESTION = re.compile(r"кто\s+(?:есть\s+|тут\s+|сидит\s+)*(?:в\s+)?(?:чате|группе|здесь|тут)|участник", re.I)
 # вопросы о том, где и на чём работает бот
 TECH_QUESTION = re.compile(
@@ -69,7 +84,7 @@ SECRET_RULE = (
 COMMANDS = ("/start", "/help", "/reset", "/soft", "/roast", "/mat", "/name", "/status",
             "/summary", "/members",
             "/draw", "/remind", "/reminders", "/delremind", "/talk", "/news", "/stop", "/app",
-            "/id", "/broadcast", "/track", "/bday", "/birthdays", "/delbday", "/lang")
+            "/id", "/broadcast", "/track", "/bday", "/birthdays", "/delbday", "/lang", "/admin", "/panel")
 DRAW = re.compile(r"^\s*(?:\S+[\s,]+){0,2}?(?:нарисуй(?:те)?|/draw(?:@\w+)?)(?!\w)(?:\s+мне(?!\w))?(.*)",
                   re.I | re.S)
 # просьба узнать песню из приложенной записи: только эти слова и ничего лишнего
@@ -77,6 +92,9 @@ FIND_MEDIA = re.compile(
     r"(?:эй )?(?:найди|найти)(?:те)?(?: мне)?(?: (?:этот|эту|это))?(?: (?:трек|песню|музыку))?"
     r"(?: (?:пожалуйста|плиз))?|что за (?:трек|песня|музыка)(?: (?:тут|играет))?")
 TALK_RULE = (
+    " Главное правило: ты всегда отвечаешь по сути. Обиду, злость и ворчание показывай словами "
+    "в самом ответе, но никогда не молчи, не отвечай «…», «ладно», «не хочу» и не отказывайся "
+    "говорить, даже если тебя обидели. "
     " Это живая болтовня в компании, а не служба поддержки. Отвечай на саму реплику, обычно "
     "одной-двумя фразами: на подкол подколом, на ерунду или набор букв шуткой, на мнение своим "
     "мнением, иногда спрашивай в ответ по теме. Никогда не требуй «конкретный запрос», не "
@@ -98,22 +116,6 @@ ABILITIES = (
     "страницу или HTML, дай один законченный файл со стилями и скриптами внутри в блоке ```html, "
     "это единственное исключение из правила про простой текст."
 )
-# «Эй, имя,» в начале ответа модель вставляет по привычке
-STARTS_WITH_EH = re.compile(r"^\s*эй\b(?:\s*,?\s*[@\w.]{1,30}(?=\s*[,!—:]))?\s*[,!.—:-]*\s*", re.I)
-
-
-def clean_reply(text):
-    """Убирает «Эй» в начале и звёздочки разметки, не трогая код."""
-    parts = text.split("```")
-    for i in range(0, len(parts), 2):
-        parts[i] = re.sub(r"(?<![\w)])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w(])", r"\1", parts[i])
-    text = "```".join(parts)
-    cut = STARTS_WITH_EH.sub("", text, count=1)
-    if cut and cut != text:
-        text = cut[0].upper() + cut[1:]
-    return text
-
-
 def parse_command(msg):
     """Команда без @username. None, если это не команда или она для другого бота."""
     text = msg.get("text", "")
@@ -139,13 +141,18 @@ def name_pattern(chat_id):
     return rf"(?<!\w)(?:{'|'.join(variants)})(?!\w)" if variants else None
 
 
-def find_media(msg):
-    """Запись, в которой просят найти песню: подпись «найди» или такой ответ на неё."""
+def bare_text(msg):
+    """Текст без обращения по имени и знаков: для коротких просьб целиком."""
     text = msg.get("text") or msg.get("caption") or ""
     pattern = name_pattern(msg["chat"]["id"])
     if pattern:
         text = re.sub(pattern, " ", text, flags=re.I)
-    if not FIND_MEDIA.fullmatch(" ".join(re.sub(r"[^\w\s]+", " ", text).split()).lower()):
+    return " ".join(re.sub(r"[^\w\s]+", " ", text).split()).lower().replace("ё", "е")
+
+
+def find_media(msg):
+    """Запись, в которой просят найти песню: подпись «найди» или такой ответ на неё."""
+    if not FIND_MEDIA.fullmatch(bare_text(msg)):
         return None
     for item in (msg, msg.get("reply_to_message") or {}):
         for kind in ("voice", "audio", "video", "video_note"):
@@ -176,16 +183,62 @@ def from_bot(msg):
     return bool(msg.get("from", {}).get("is_bot")) and "sender_chat" not in msg
 
 
-def allow_bot_reply(chat_id):
+def bot_turn(msg):
+    """Пора ли отвечать боту. Если рано, запоминает сообщение и отвечает позже."""
+    chat_id = msg["chat"]["id"]
+    key = (chat_id, msg.get("message_id"))
     with bot_lock:
-        now, times = time.time(), bot_times[chat_id]
-        while times and now - times[0] > 3600:
-            times.popleft()
-        if bot_streak[chat_id] >= BOT_STREAK_LIMIT or len(times) >= BOT_HOUR_LIMIT:
+        if key in bot_answered:
             return False
-        bot_streak[chat_id] += 1
-        times.append(now)
-        return True
+        wait = BOT_INTERVAL - (time.time() - bot_replied.get(chat_id, 0))
+        if wait > 0:
+            bot_waiting[chat_id] = msg  # отвечу на самое свежее
+            bot_last[chat_id] = f"отвечу через {int(wait // 60) + 1} мин."
+            monitor.record("ждёт", chat_id, bot_last[chat_id],
+                           msg.get("text", ""), msg.get("from", {}).get("first_name", ""))
+            return False
+        bot_waiting.pop(chat_id, None)
+        if msg.get("message_id") is not None:
+            bot_answered.append(key)
+        allowed = bot_streak[chat_id] < BOT_STREAK_LIMIT
+        if allowed:
+            bot_streak[chat_id] += 1
+            bot_replied[chat_id] = time.time()
+    if not allowed:
+        bot_last[chat_id] = "молчу: долго болтаем без людей"
+        explain_silence(chat_id, "Ладно, с ботом пока закругляюсь. Напишет кто-то из людей — "
+                                 "смогу продолжить.")
+        return False
+    bot_last[chat_id] = "отвечаю"
+    return True
+
+
+def answer_waiting_bots():
+    now = time.time()
+    with bot_lock:
+        due = [c for c in bot_waiting if now - bot_replied.get(c, 0) >= BOT_INTERVAL]
+        waiting = [bot_waiting.pop(c) for c in due]
+    for msg in waiting:
+        msg = bot_versions.get((msg["chat"]["id"], msg.get("message_id")), msg)
+        if bot_turn(msg):
+            threading.Thread(target=deliver, args=(msg, True), daemon=True).start()
+
+
+def explain_silence(chat_id, text):
+    """Чтобы остановка спора не выглядела игнором. Не чаще раза в 10 минут и не ответом боту."""
+    with bot_lock:
+        if time.time() - bot_notice.get(chat_id, 0) < 600:
+            return
+        bot_notice[chat_id] = time.time()
+    try:
+        send(chat_id, text)
+    except Exception as e:
+        log.warning("Не удалось объяснить паузу: %s", safe(e))
+
+
+def has_content(msg):
+    return any(msg.get(k) for k in ("text", "caption", "photo", "voice", "audio", "video",
+                                    "video_note", "animation", "document"))
 
 
 def rich_text(value):
@@ -226,25 +279,59 @@ def rename(chat_id, new_name):
     return f"Ладно, теперь я {new_name}."
 
 
-def help_text(name):
-    return (f"Привет! Я {name}.\n\n"
-            "Пиши вопросы, кидай голосовые, фото, видео и документы.\n"
-            "В группе зови меня по имени или отвечай на мои сообщения.\n\n"
-            "нарисуй … — рисунок карандашом\n"
-            "напомни через 10 минут … — напоминание\n"
-            "/reminders — мои напоминания, /delremind номер — удалить\n"
-            "найди исполнитель название — музыка\n"
-            "ответь «найди» на голосовое или видео — поищу песню\n"
-            "мой день рождения 05.12 — запомнить дату, /birthdays — сколько до праздников\n"
-            "/summary — разбор чата\n/members — кто в чате\n"
-            "/talk — писать первым (вкл/выкл)\n"
-            "/mat, /roast, /soft — характер\n"
-            "/lang — язык общения\n"
-            "кинь .html или попроси сайт — открою кнопкой\n"
-            "/name Имя — дать мне имя\n"
-            "/stop — без новостей, /news — с новостями\n"
-            "/app — приложение (в личке)\n"
-            "/reset — очистить память диалога")
+def help_text(name, owner=False):
+    """Что бот умеет: одним понятным сообщением (HTML)."""
+    sections = [
+        ("💬 Общение", ["зови по имени или отвечай на мои сообщения",
+                       "/soft добрый · /roast дерзкий · /mat с матом",
+                       "«теперь тебя зовут …» · /lang — язык", "/reset — забыть разговор"]),
+        ("👀 Что понимаю", ["фото и задания на них, видео, кружки, голосовые",
+                          "документы PDF, Word, Excel, PowerPoint",
+                          "сайт или .html — дам кнопку «Открыть файл»"]),
+        ("🎵 Музыка", ["«найди исполнитель название» — поиск трека",
+                      "ответь «найди» на голосовое или видео — узнаю песню"]),
+        ("🖼 Картинки", ["«нарисуй …» — рисунок карандашом",
+                        "«найди картинку …» — ссылки на поиск"]),
+        ("👥 Чат", ["/summary — разбор чата · /members — кто тут",
+                   "«кто молчит», «кто офигел», «кто больше всех пишет»",
+                   "/talk — писать первым, когда скучно",
+                   "«не отмечай меня» — не буду дёргать"]),
+        ("⏰ Даты и дела", ["«напомни через 10 минут …» · /reminders · /delremind номер",
+                          "«мой день рождения 05.12» · /birthdays"]),
+        ("⚙️ Ещё", ["/app — приложение (в личке)", "/news и /stop — новости"]),
+    ]
+    if owner:
+        sections.append(("🔑 Тебе как владельцу", [
+            "/admin — админка", "/panel — наблюдать, что я делаю",
+            "/broadcast текст — рассылка", "/status — проверка"]))
+    body = "\n\n".join(f"<b>{title}</b>\n" + "\n".join(f"• {html.escape(item)}" for item in items)
+                       for title, items in sections)
+    return f"Привет! Я {html.escape(name)}. Вот что умею:\n\n{body}"
+
+
+def send_help(msg):
+    chat_id = msg["chat"]["id"]
+    owner = msg["chat"]["type"] == "private" and is_owner(msg.get("from", {}))
+    tg("sendMessage", chat_id=chat_id, parse_mode="HTML", text=help_text(bot_name(chat_id), owner),
+       reply_parameters={"message_id": msg.get("message_id", 0), "allow_sending_without_reply": True})
+    return ""
+
+
+def open_admin(msg):
+    """Как попасть в админку: владельцу в личке сразу кнопки."""
+    chat_id = msg["chat"]["id"]
+    if not is_owner(msg.get("from", {})):
+        return "Админка только для владельца."
+    if msg["chat"]["type"] != "private":
+        return "Напиши мне в личку /admin — там дам кнопки."
+    tg("sendMessage", chat_id=chat_id, parse_mode="HTML",
+       text="<b>Админка</b>\nРассылка и настройки чатов — первая кнопка. Что я делаю прямо "
+            "сейчас — вторая (ссылка действует сутки, никому её не пересылай).\n\nЕщё путь: /app → "
+            "меню ☰ → «Админ».",
+       reply_markup={"inline_keyboard": [
+           [{"text": "Открыть админку", "web_app": {"url": f"{PUBLIC_URL}/app?page=admin"}}],
+           [{"text": "Наблюдать за ботом", "url": monitor.link()}]]})
+    return ""
 
 
 def bot_check(chat_id):
@@ -288,13 +375,19 @@ def command_reply(chat_id, msg, command):
                 f"Вижу все сообщения групп: {yes(me.get('can_read_all_group_messages'))}\n"
                 f"Сообщений от ботов получено: {bot_messages[chat_id]}\n"
                 f"Последнее от бота: {bot_last.get(chat_id, 'ничего не приходило')}\n"
+                f"Боту отвечаю не чаще раза в {BOT_INTERVAL / 60:g} мин, подряд без людей: до "
+                f"{BOT_STREAK_LIMIT}\n"
+                f"Пишу первым: {yes(chat_info(chat_id)['talk'])}\n"
                 f"Рисование настроено: {yes(media.draw_enabled())}\n"
+                f"Запасной ИИ: {yes(backup_enabled())}\n"
                 f"Последней отвечала модель: {last_model.get('text', 'ещё не отвечала')}"
                 + (bot_check(chat_id) if group else ""))
     if command in ("/start", "/help"):
         if command == "/start":
             update_chat(chat_id, news=True)
-        return help_text(name)
+        return send_help(msg)
+    if command in ("/admin", "/panel"):
+        return open_admin(msg)
     if command == "/reset":
         history[chat_id].clear()
         return "Память диалога очищена."
@@ -311,10 +404,11 @@ def command_reply(chat_id, msg, command):
         update_chat(chat_id, news=command == "/news")
         return "Новости включены." if command == "/news" else "Новости отключены. /news — включить."
     if command == "/talk":
+        load_style(chat_id)
         on = argument.lower() != "off" if argument else not chat_info(chat_id)["talk"]
-        update_chat(chat_id, talk=on)
-        return ("Буду иногда писать первым, если тут тихо. /talk off — выключить." if on
-                else "Ладно, первым не пишу.")
+        set_talk(chat_id, on)
+        return ("Буду писать первым, когда тут скучно, и могу кого-нибудь отметить. "
+                "/talk off — выключить." if on else "Ладно, первым не пишу.")
     if command == "/reminders":
         items = features.list_reminders(chat_id, user.get("id"))
         return "\n".join(f"№{r['id']} {r['when']} — {r['text']}" for r in items) or "Напоминаний нет."
@@ -374,6 +468,9 @@ def ask_from_app(chat_id, user, text):
         return {"reply": f"Владелец {OWNER}. Дальше не в курсе."}
     if TECH_QUESTION.search(text):
         return {"reply": "А это секрет. Спроси что-нибудь поинтереснее."}
+    if ABOUT_QUESTION.fullmatch(bare_text({"text": text, "chat": {"id": chat_id}})):
+        plain = re.sub(r"</?b>", "", help_text(bot_name(chat_id), is_owner(user)))
+        return {"reply": html.unescape(plain)}
     wanted = DRAW.match(text)
     if wanted:
         return {"image": base64.b64encode(media.draw(chat_id, wanted[1])).decode()}
@@ -460,8 +557,19 @@ def answer(chat_id, msg):
     question = msg.get("text") or ""
     if not command and OWNER_QUESTION.search(question):
         return f"Владелец {OWNER}. Дальше не в курсе."
+    if not command and not bot_author and ABOUT_QUESTION.fullmatch(bare_text(msg)) and question:
+        return send_help(msg)
+    if not command and not bot_author and ADMIN_QUESTION.search(question) and len(question) < 80:
+        return open_admin(msg)
     if not command and TECH_QUESTION.search(question):
         return "А это секрет. Спроси что-нибудь поинтереснее."
+    if group and not bot_author and (PING_OFF.search(question) or PING_ON.search(question)):
+        key = (chat_id, user.get("id"))
+        if PING_OFF.search(question):
+            no_ping.add(key)
+            return "Ок, сам тебя отмечать не буду."
+        no_ping.discard(key)
+        return "Ок, буду и тебя дёргать."
     if not bot_author:
         source = None if command else find_media(msg)
         if source:
@@ -587,10 +695,15 @@ def answer(chat_id, msg):
             extra = (f"Сделай подробный разбор чата по {count} последним сообщениям: темы, кто что "
                      "говорил, споры, итог. Скажи, что разобрал только эту часть переписки.")
         else:
-            lines, extra = features.transcript(chat_id, 1500)[0], ""
+            size = 3000 if ACTIVITY_QUESTION.search(question) else 1500
+            lines, extra = features.transcript(chat_id, size)[0], ""
             older = features.search_log(chat_id, question)
             if older:
                 lines = f"(старые сообщения по теме)\n{older}\n(последние)\n{lines}"
+        if group and ACTIVITY_QUESTION.search(question):
+            prompt += (f" Данные о тех, кого ты видел: {features.activity_info(chat_id)}. Отвечай по "
+                       "ним, здесь можно подробнее. Кто перегибает, суди ещё и по переписке. Тех, кто "
+                       "ни разу не писал при тебе, ты не видишь: скажи об этом коротко.")
         if wants_members:
             prompt += (f" {features.members_info(chat_id)} Перечисляй только этих людей и честно скажи, "
                        "что полный список Telegram ботам не даёт.")
@@ -652,6 +765,8 @@ def handle_update(update):
     if allowed and not bot_author and "pinned_message" not in msg:
         update_chat(chat_id, type=kind, last=time.time(), nudged=False,
                     title=msg["chat"].get("title") or msg["chat"].get("first_name", ""))
+    if allowed:
+        load_style(chat_id)  # включено ли здесь «писать первым»
     if allowed and msg.get("audio"):
         extras.remember_track(chat_id, msg)
     if group and not bot_author:
@@ -670,16 +785,34 @@ def handle_update(update):
         if msg["from"].get("id") == me.get("id") or parse_command(msg):
             return
         with bot_lock:
-            if key in bot_answered:
+            if key in bot_answered or key in bot_pending:
                 return
-            if msg.get("message_id") is not None:
-                bot_answered.append(key)
-        if not allow_bot_reply(chat_id):
-            bot_last[chat_id] = "молчу: лимит ответов ботам"
-            return
-        bot_last[chat_id] = "отвечаю"
+            bot_pending.add(key)
         time.sleep(BOT_PAUSE)  # заодно ждём, пока бот допишет сообщение
-        msg = bot_versions.get(key, msg)
+        with bot_lock:
+            bot_pending.discard(key)
+            msg = bot_versions.get(key, msg)
+            if not has_content(msg):  # пустая заготовка: ответим, когда придёт правка с текстом
+                bot_last[chat_id] = "жду, пока бот допишет сообщение"
+                return
+        if not bot_turn(msg):
+            return
+    deliver(msg, bot_author)
+
+
+def deliver(msg, bot_author):
+    """Отвечает на сообщение и записывает для наблюдения, из-за чего."""
+    user = msg.get("from", {})
+    asked = msg.get("text") or msg.get("caption") or "[без текста: запись, фото или файл]"
+    with monitor.doing(ask=asked, who=user.get("first_name", ""), bot=bot_author,
+                       owner=is_owner(user)):
+        process(msg, bot_author)
+
+
+def process(msg, bot_author):
+    """Готовит ответ на сообщение и отправляет его."""
+    chat_id = msg["chat"]["id"]
+    group = msg["chat"]["type"] != "private"
     reply_to = msg.get("message_id") if group else None
     # просят поспорить с ботом: отвечаем прямо на его сообщение, чтобы он это увидел
     target = msg.get("reply_to_message", {})
@@ -699,6 +832,8 @@ def handle_update(update):
     except BotError as e:
         if bot_author:
             bot_last[chat_id] = f"не смог ответить: {e}"
+            if isinstance(e, RateLimited):
+                explain_silence(chat_id, f"Боту пока не отвечу. {e}")
         else:
             send(chat_id, str(e), reply_to)
     except Exception as e:
@@ -716,11 +851,13 @@ def handle_update(update):
 class Handler(BaseHTTPRequestHandler):
     timeout = 60
 
-    def reply(self, code, body=b"OK", kind="text/plain; charset=utf-8"):
+    def reply(self, code, body=b"OK", kind="text/plain; charset=utf-8", headers=None):
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -731,6 +868,12 @@ class Handler(BaseHTTPRequestHandler):
             if page is None:
                 return self.reply(404, "Файл устарел, пришли его боту ещё раз.".encode())
             return self.reply(200, page.encode(), "text/html; charset=utf-8")
+        if self.path.split("?")[0] == "/panel":
+            with open(os.path.join(HERE, "panel.html"), "rb") as f:
+                return self.reply(200, f.read(), "text/html; charset=utf-8", {
+                    "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+                    "Cache-Control": "no-store"})
         if self.path.split("?")[0] == "/app":
             with open(os.path.join(HERE, "app.html"), "rb") as f:
                 return self.reply(200, f.read(), "text/html; charset=utf-8")
@@ -757,7 +900,12 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_json(7 * 1024 * 1024 if upload else 64 * 1024)
             except ValueError:
                 return self.reply(400, b"Bad request")
-            code, result = webapp.api(self.path[5:], body, ask_from_app, ask_file)
+            if self.path == "/api/panel":
+                if not monitor.check_key(body.get("key", "")):
+                    return self.reply(401, b'{"error": "key"}', "application/json")
+                code, result = 200, monitor.snapshot()
+            else:
+                code, result = webapp.api(self.path[5:], body, ask_from_app, ask_file)
             return self.reply(code, json.dumps(result, ensure_ascii=False).encode(), "application/json")
         secret = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
         if self.path != "/webhook" or not hmac.compare_digest(secret.encode(), WEBHOOK_SECRET.encode()):
@@ -797,7 +945,7 @@ def main():
     except Exception as e:
         log.warning("Кнопка приложения не установлена: %s", safe(e))
     threading.Thread(target=features.scheduler, daemon=True,
-                     args=(float(os.environ.get("TICK", "5")),)).start()
+                     args=(float(os.environ.get("TICK", "5")), (answer_waiting_bots,))).start()
     log.info("Бот запущен (версия %s), порт %s, имя %s, стиль %s, видит все сообщения групп: %s",
              VERSION, PORT, BOT_NAME, DEFAULT_STYLE, me.get("can_read_all_group_messages"))
     server.serve_forever()
